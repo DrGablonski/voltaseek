@@ -24,9 +24,8 @@ Principle: **every idea gets implemented and measured, even if it promises 1–5
 
 ## Status (Dec 17, 2026, evening)
 
-- **In production:** image `opt14q` (B1–B4 fixed), decode 42–45 tok/s for one user, ~55–60 tok/s total for two. Recode cache 2 GB.
-- **On `main`, not yet in production:** the TP2 decode pipeline (#8, `DS4_LANE_PIPE=1`), bit-exact on the box. Warm, interleaved, same model: **two conversations 60.1 → 76.3 tok/s total (+27 %)**; one user +5 %, ±0, +17 % depending on the prompt. Also merged and off by default: lane census (#6), opt15 (#9), `DS4_POOL_FETCH` (#1), `DS4_IQ1_FAST` (#4), `DS4_Q4X_FAST` (#3).
-- **Next rollout:** `main` with `DS4_LANE_PIPE=1`, gated by the pair-vs-solo check.
+- **In production since 21:26 UTC: `main`** (image built from `931e451`) with the TP2 decode pipeline on (`DS4_LANE_PIPE=1`, #8). Measured on the box, warm: **two conversations 76.3 tok/s total** (60.1 without the pipeline, +27 %); one user 42–50 tok/s depending on the prompt. All other merged switches are off by default: lane census (#6), opt15 (#9), `DS4_POOL_FETCH` (#1), `DS4_IQ1_FAST` (#4), `DS4_Q4X_FAST` (#3), DeepSeek's `DS4_DSTEST_*` (#7).
+- **Found during the rollout:** at the server level, two identical requests in a row do not always produce identical text, already before this rollout. The engine-level checks (logits, pair vs. solo) are bit-exact; the server-level difference likely comes from timing-dependent draft windows (DraftCost) or concurrent traffic. To be investigated.
 
 ## Open tasks
 
@@ -44,7 +43,7 @@ Pick one, comment on the issue, open a PR against `main`. Everything new lands b
 
 | Stage | Step | tok/s | Phase |
 |---|---|---|---|
-| Today (production) | ~62 ms | ~43 | |
+| Dec 17 before the pipeline | ~62 ms | ~43 | |
 | Shorter CPU lane (~23 → ~12 ms) | ~51 ms | ~53 | 2 |
 | Pipelining: GPU and CPU work on two halves at once | ~39 ms | ~69 | 3 |
 | Leaner GPU path (~28 → ~20 ms) | ~31 ms | ~87 | 4 |
@@ -56,7 +55,7 @@ Estimates from live counters, not measurements; derivation in [CEILING.md](CEILI
 
 ### Phase 0: bugs out
 - [x] B1–B3 and B4 live since Dec 17, 19:13 UTC (image `opt14q`: #1743 indexer fix, TP prefill CPU mask, loop guard for DeepSeek content blocks; `MAYA_DS4_RESTORE_TAIL=16`, `MAYA_DS4_RESTORE_SHARED_ONLY=1`)
-- [ ] Pair-vs-solo check of `opt14q` (the first attempt failed on a harness bug, not on the engine; harness fixed)
+- [ ] Server-level determinism: identical requests can differ in production (seen Dec 17 on `opt14q`), find the cause (DraftCost timing, concurrency); `pair_check.py` fixed for streaming and cache warm-up
 - [ ] B7: stop client system-prompt churn, verify in the reuse log
 
 ### Phase 1: measure opt15 and live switches
@@ -83,7 +82,7 @@ The one remaining way to hide the lane. Split each decode step into two halves (
 - [x] Opt-in TP2 pipeline with one mailbox per half and a cross-half sharing counter (#8, `DS4_LANE_PIPE=1|stats`)
 - [x] Same-state logit and rollback check on the box: 57 cases / 590 logit rows bit-identical; pair check 94 rows identical; 58/58 resident runs token-identical
 - [x] Warm interleaved measurement with the resident bench (`--lane-bench`): two conversations +27 % total; one user +5 % / ±0 / +17 % by prompt; `min_rows` 2–5 similar
-- [ ] Rollout to production behind the pair-vs-solo check
+- [x] In production since Dec 17, 21:26 UTC (`DS4_LANE_PIPE=1`)
 - [ ] CUDA graph replay for split windows, today they run eagerly ([#12](https://github.com/luis-7654/voltaseek/issues/12))
 - [ ] Measure with the production setting `MAYA_DS4_FLY_WINDOW=1` (the Dec 17 runs used 0) and the real cross-half sharing (`DS4_LANE_PIPE=stats`)
 

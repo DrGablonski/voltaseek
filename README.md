@@ -13,12 +13,12 @@ Two Tesla V100 16 GB · two Xeon E5-2680 v4 (Broadwell) · 160 GB DDR4 · one HP
 
 ---
 
-| | Dec 15 (stock engine) | **Dec 17 (voltaseek, in production)** | Goal |
-|---|---:|---:|---:|
-| Decode, one user | 20–23 tok/s | **42–45 tok/s** | 75–90 tok/s (stretch 100, [roadmap](docs/ROADMAP.md)) |
-| Decode, two users (total) | – | **~55–60 tok/s** (76 on `main` with the decode pipeline, not yet in production) | ≥ 2 × 45 tok/s |
-| Prefill, agent turn on a cache hit (~2.6K new tokens) | – | **~720 tok/s** · TTFT 3.5 s | ≥ 1,000 tok/s · TTFT ≤ 2.5 s |
-| Long reads (~180K tokens, YOCO) | – | **~1,000 tok/s** | ≥ 1,500 tok/s |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/speed-dark.svg">
+  <img alt="Speed today vs. goal. Decode one user: stock engine 20–23 tok/s, voltaseek 42–45, goal 75–90. Decode two users total: voltaseek 76 tok/s, goal 2 × 45. Prefill on an agent turn with a cache hit: ~720 tok/s, goal at least 1,000. Long read of ~180K tokens: ~1,000 tok/s, goal at least 1,500." src="assets/speed-light.svg">
+</picture>
+
+Measured on the box, Dec 17, 2026. Solid bars: `main`, which is what runs in production. Hatched: the goal. Details in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 The model is ~140 GB at ~1.7 bits/weight (unsloth `UD-IQ1_M`). Only 32 GB fit in VRAM, so most experts live in system RAM and are computed by a **CPU expert lane** on two 2016 Xeons, while the GPUs run attention, the shared expert and the hottest ~10 % of routed experts. Everything else in this repo is about making that split fast: kernels, placement, overlap, speculative decoding, caching for agent workloads, and correctness under two concurrent users.
 
@@ -74,7 +74,7 @@ Volta (sm_70) needs CUDA 12.x. CI builds `maya-ds4` for sm_70 on every push ([.g
 
 ## Status
 
-Work in progress, moving fast. `main` is what runs in production plus fixes that are built but not yet switched on. New optimisations land behind environment switches (default off) and are only enabled after an A/B measurement on the real box.
+Work in progress, moving fast. `main` is what runs in production. New optimisations land behind environment switches (default off) and are only enabled after an A/B measurement on the real box.
 
 ## License
 
