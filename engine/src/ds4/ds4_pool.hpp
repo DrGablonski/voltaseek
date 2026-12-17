@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -36,6 +37,11 @@ inline void cpu_relax() {
 class Pool {
 public:
     explicit Pool(int n, const std::vector<int>& cpus = {}, int spin_us = 200) : spin_us_(spin_us) {
+        // DS4_POOL_FETCH=1 (off by default, all Pools): after a worker's first ticket, claim one job at
+        // a time without CAS retries. Read once per pool, before the workers start.
+        const char* v = std::getenv("MAYA_DS4_POOL_FETCH");
+        if (!v) v = std::getenv("DS4_POOL_FETCH");
+        fetch_ = v && std::strcmp(v, "1") == 0;
         for (int i = 0; i < n; ++i) {
             th_.emplace_back([this] { loop(); });
             if (!cpus.empty()) os::pin_thread(th_.back(), cpus[(size_t) i % cpus.size()]);
@@ -95,9 +101,28 @@ public:
     }
 
 private:
+    void work_fetch(uint64_t g, uint32_t n) {
+        // A late worker still needs the generation-checked CAS. On failure retry with the value CAS returned.
+        uint64_t t = ticket_.load(std::memory_order_acquire);
+        do {
+            if ((t >> 32) != g || (uint32_t) t >= n) return;
+        } while (!ticket_.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel));
+
+        // Until we publish the first job's completion the caller cannot finish this batch. One excess ticket
+        // per participant at most (n and the worker count both fit in int, plus the caller): no carry into g.
+        int local_done = 0;
+        uint32_t i = (uint32_t) t;
+        do {
+            (*fn_)((int) i);
+            ++local_done;
+            i = (uint32_t) ticket_.fetch_add(1, std::memory_order_relaxed);
+        } while (i < n);
+        done_.fetch_add(local_done, std::memory_order_acq_rel);
+    }
     void work(uint64_t g) {
         int local_done = 0;
         const int n = total_.load(std::memory_order_acquire);
+        if (fetch_) return work_fetch(g, (uint32_t) n);
         const int nthr = (int) th_.size() + 1;
         // One job a ticket, as before #1717: contiguous blocks of n / (2 x threads) jobs measured 13.6% slower decode
         // on 3 V100s with DeepSeek-V4.1-Flash-1214 Maya-XS (CPU lane: ~4,200 experts a token, 20 threads; 49.8 vs
@@ -143,6 +168,7 @@ private:
 
     std::vector<std::thread> th_;
     int spin_us_;
+    bool fetch_;
     int n_ = 0;   // the current batch's size (the caller's side)
     const std::function<void(int)>* fn_ = nullptr;
     alignas(64) std::atomic<uint64_t> ticket_{0};
