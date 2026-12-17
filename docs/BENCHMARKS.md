@@ -146,3 +146,7 @@ solo/paired logits and reports aggregate rates in details. Use trusted local
 input only. The raw engine protocol is `SOLO|PAIR min_rows tokens confidence ids`
 (one width per line), with READY at startup, IDS and DONE per successful run,
 ERROR on invalid input, and QUIT or EOF to unload.
+
+## Lane census (where the CPU lane's time goes)
+
+`DS4_LANE_CENSUS=<file>` (off by default) counts, per layer and expert, the decode lane's calls, rows and how many of them the recode cache served. The engine writes the file every `DS4_LANE_CENSUS_SEC` seconds (60) and at exit. `python3 engine/tools/ds4_lane_census.py <file> --bw iq1_s=…,iq1x=…` turns it into lane time by format, heat concentration, the ms per step that more recode budget would save (best value per GB first), how well the current recode budget is spent, and how much RAM cold copies hold. Calibrate `--bw` (GB/s per socket, in each format's own bytes) on the box with `ds4_iq1_fast_test --bench` and `ds4_iq2_rows_test --bench`.

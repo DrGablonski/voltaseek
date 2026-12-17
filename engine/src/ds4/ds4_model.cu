@@ -48,6 +48,7 @@
 #include "../core/vram_late.hpp"
 #include "ds4_q6k.cuh"
 #include "ds4_pool.hpp"
+#include "ds4_lane_census.hpp"
 #include "ds4_path_policy.hpp"
 #include "ds4_place.hpp"
 #include "ds4_prefill_stats.hpp"
@@ -2705,6 +2706,41 @@ struct Model::Impl {
     std::condition_variable q4x_cv;
     std::deque<Q4xJob> q4x_q;
     std::thread q4x_th;
+    LaneCensus census;   // (DS4_LANE_CENSUS: the decode lane's calls by layer and expert, src/ds4/ds4_lane_census.hpp)
+
+    // the census's file, whole: each layer's expert formats and sizes, each expert's RAM copy, recodes and heat
+    void census_write() {
+        const int NHk = NH;
+        const auto layer = [&](int il, LaneCensus::Layer& o) {
+            if (il < 0 || (size_t) il >= L.size()) return false;
+            const Layer& l = L[(size_t) il];
+            if (l.mtp || l.il != il || l.n_exp <= 0) return false;
+            o.gu_type = gg::type_name(gg::expert_type(l.lay, 0));
+            o.dn_type = gg::type_name(gg::expert_type(l.lay, 2));
+            o.gu_raw = (uint64_t) (mx_part_bytes(l, 0) + mx_part_bytes(l, 1));
+            o.dn_raw = (uint64_t) mx_part_bytes(l, 2);
+            if ((size_t) il < q4x_L.size()) {
+                const Q4xLayer& ql = q4x_L[(size_t) il];
+                o.gu_kind = ql.gu_kind, o.dn_kind = ql.dn_kind;
+                o.gu_rc = ql.gu_kind ? (uint64_t) (2 * ql.gu_half) * (uint64_t) NHk : 0;
+                o.dn_rc = ql.dn_kind ? (uint64_t) ql.dn_half * (uint64_t) NHk : 0;
+            }
+            return true;
+        };
+        const auto expert = [&](int il, int e, LaneCensus::Expert& o) {
+            const Layer& l = L[(size_t) il];
+            o.in_ram = e < (int) l.ram.size() && l.ram[(size_t) e] >= 0;
+            if (q4x_on && (size_t) il < q4x_L.size() && e < l.n_exp) {
+                const Q4xLayer& ql = q4x_L[(size_t) il];
+                o.rc_gu = ql.gu_kind && ql.gu_p[(size_t) e * kMaxNH].load(std::memory_order_relaxed) != nullptr;
+                o.rc_dn = ql.dn_kind && ql.dn_p[(size_t) e * kMaxNH].load(std::memory_order_relaxed) != nullptr;
+            }
+            const size_t i = (size_t) il * (size_t) g.n_exp + (size_t) e;
+            o.prof = i < prof.size() ? prof[i] : 0;
+        };
+        if (!census.write(layer, expert))
+            std::fprintf(stderr, "ds4: lane census: could not write %s\n", LaneCensus::env_path().c_str());
+    }
 
     // the recode cache's forms by kind (Q4xLayer::gu_kind / dn_kind): a row's bytes, a matrix's conversion, the lane's rows
     static size_t q4x_kind_rb(int kind, int n) {
@@ -3469,6 +3505,7 @@ struct Model::Impl {
             cudaSetDevice(cur);
             hr_st = nullptr;
         }
+        if (census.on()) census_write();   // (before the recode cache goes)
         {
             std::lock_guard<std::mutex> lk(q4x_mu);
             q4x_stop = true;
@@ -6208,6 +6245,14 @@ struct Model::Impl {
         }
         if (pk.gguf) make_pools();
         q4x_init();
+        if (pk.gguf) {
+            const std::string cp = LaneCensus::env_path();
+            if (!cp.empty()) {
+                census.init((int) L.size(), g.n_exp, cp, LaneCensus::env_every_s(), now_ms());
+                std::fprintf(stderr, "ds4: lane census on: %s (every %.0f s and at exit)\n", cp.c_str(),
+                             LaneCensus::env_every_s());
+            }
+        }
         if (chunk > 0) {
             // the CPU lane's parts pinned (the chunks stream them to the GPUs by DMA), each layer's virtual slots
             // An OS that will not lock them all keeps them unpinned (#521: Windows counts page-locked memory against its
@@ -14151,6 +14196,15 @@ struct Model::Impl {
                 if (q4l != nullptr && q4l->dn_kind && q4l->dn_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed)) rd += en.n;
             }
             st.lane_rows += rows, st.lane_rc_gu += rg, st.lane_rc_dn += rd;
+        }
+        if (census.on()) {   // (DS4_LANE_CENSUS: the same test per entry, by layer and expert)
+            census.call(l.il);
+            for (const Ent& en : ents) {
+                const bool cg = q4l != nullptr && q4l->gu_kind && q4l->gu_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed);
+                const bool cd = q4l != nullptr && q4l->dn_kind && q4l->dn_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed);
+                census.ent(l.il, en.e, en.n, cg, cd);
+            }
+            if (census.due(now_ms())) census_write();
         }
         {   // (os::prefetch_cold, as above: the resident ones are left alone - on Windows the hint walks every page of a
             // range, ~0.13 ms an IQ2_XXS expert, on the lane's critical path before the first entry computes.
