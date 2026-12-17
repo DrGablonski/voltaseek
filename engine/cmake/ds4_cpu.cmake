@@ -116,6 +116,16 @@ add_executable(ds4_iq_host_test tests/ds4_iq_host_test.cpp src/ds4/ds4_iq_cpu.cp
 target_include_directories(ds4_iq_host_test PRIVATE third_party/ggml)
 target_link_libraries(ds4_iq_host_test PRIVATE maya_kernels_cpu)
 add_test(NAME ds4_iq_host_test COMMAND ds4_iq_host_test)
+# IQ1_S's rows with DS4_IQ1_FAST off and on, and iq1x, against the original AVX2 rows and ggml-cpu's dot bit for bit,
+# 1-8 tokens (no GPU; includes ds4_iq_cpu.cpp as ds4_iq1_bench does); --bench --threads N times them
+add_executable(ds4_iq1_fast_test tests/ds4_iq1_fast_test.cpp)
+target_include_directories(ds4_iq1_fast_test PRIVATE third_party/ggml)
+target_link_libraries(ds4_iq1_fast_test PRIVATE maya_kernels_cpu)
+foreach(_fast 0 1)
+  add_test(NAME ds4_iq1_fast${_fast} COMMAND ds4_iq1_fast_test)
+  set_tests_properties(ds4_iq1_fast${_fast} PROPERTIES ENVIRONMENT DS4_IQ1_FAST=${_fast} TIMEOUT 120
+                       SKIP_RETURN_CODE 77)
+endforeach()
 add_executable(ds4_reader_cpus_test tests/ds4_reader_cpus_test.cpp)
 target_include_directories(ds4_reader_cpus_test PRIVATE src)
 add_test(NAME ds4_reader_cpus_test COMMAND ds4_reader_cpus_test)
