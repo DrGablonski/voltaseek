@@ -1,0 +1,49 @@
+# History
+
+Three days from "it runs" to "it serves agents". Times in UTC, 2026.
+
+## Dec 15: getting it running
+
+| | |
+|---|---|
+| morning | DeepSeek-V4.1-Flash-1214 prepared on Project Maya, `UD-IQ1_M` download, Engram tables on SSD |
+| opt1–opt3 | Broadwell AVX2 IQ kernels (`IQ2_XS` 3.2× vs ggml), NUMA `q4x` cache, 2-bit `iq1x` kernel, Maya v1.2.17 |
+| first window | decode **20.4–22.7 tok/s**, 3.7K cold prefill 171 tok/s |
+| opt4/opt5 | TP2 instead of a serial layer split, `dspark-xs2` drafter, YOCO across TP, `performance` governor, live tuning → **32.3 tok/s** |
+| evening | public behind the API gateway |
+
+## Dec 16: throughput
+
+| | |
+|---|---|
+| opt6–opt8 (night) | CPU lane for small prefill slices, column-wise down copies (−40 % PCIe traffic on the x8 GPU) |
+| opt9 | `q4x16`, hybrid CPU+PCIe experts, prefill top-k 4 on layers 2–19 (lossy), Markov drafter in Q8 → 24K cold prefill **1,247 tok/s** (2.9× opt5) |
+| opt10 | session VRAM swapping, per-slot prompt lookup, AVX2 `NT=7/8` kernels, Engram prefetch → code edit 48 → **61 tok/s** |
+| opt11b | server fault recovery, slot count from env |
+| opt12–opt14 | CPU kernels (IQ1x at 6 threads +37–42 %), AVX2 quantisation, more accepted drafts; per-request "anatomy" line shows the CPU lane is the main block |
+| opt14h | experts in a tmpfs volume that survives restarts, throttled boot → thinking-heavy decode 39 → **47 tok/s** |
+| opt14j + L1 | new AVX2 kernels, lossy routing level L1 → thinking 46.3, code 56.3, edit 77.4 tok/s |
+
+## Dec 17: prefill, two users, correctness
+
+| | |
+|---|---|
+| profile | GPU0 waits ~27 ms per step for the CPU lane; lane on physical cores only: −10 %, rejected |
+| night shift | drafter chain/confidence, recode v2, 46 threads, adaptive recode cache: all rejected after A/B |
+| opt14n | prompt memo (tokenise 164 → 11 ms), linear rendering, loop guard keeps history, event log → short turns TTFT 1.01 → 0.79 s, agent prefill ~720 tok/s. **In production.** |
+| two users | ~55 tok/s total in paired steps |
+| afternoon | bugs B1–B3, B5, B6 found ([BUGS.md](BUGS.md)); tqLLM, buun-llama, DeepInfer and expert parallelism reviewed (EP rejected: −6 to +8 % estimated) |
+| evening | opt15: 11 optimisations behind `DS4_OPT15_*` switches; this repo |
+
+## Rejected after measurement
+
+| Idea | Result |
+|---|---|
+| Drafter chaining (`DS4_DSPARK_CHAIN`) | acceptance 76 → 54 %, decode 56.7 → 52.9 tok/s |
+| Drafter confidence 0.20 / 0.45 | worse than 0.30 |
+| CPU lane on physical cores only | lane +10 % slower |
+| 46 instead of 38 lane threads | no gain |
+| Adaptive recode cache | lane slower (37.4 → 40.7 ms) |
+| More CPU rows in prefill (`FLOW_CPU_MAX_TOKS` 20/40/64) | 658 / 550 / 472 vs ~720 tok/s |
+| Pinned RAM copies | +3 %, not worth the boot cost |
+| Prefill route prior 0.5 (lossy) | **+18 %**, pending a quality decision |

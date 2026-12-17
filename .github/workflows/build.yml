@@ -1,0 +1,61 @@
+# Build maya-ds4 for Volta (sm_70, CUDA 12) and check the Python server on every push.
+# No GPU here: correctness and speed are measured on the real box (see docs/BENCHMARKS.md).
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Byte-compile the server
+        run: python -m compileall -q engine/serve
+
+  maya-ds4:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    steps:
+      - name: Tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates cmake ninja-build git curl unzip python3 ccache
+      - uses: actions/checkout@v4
+      - name: llama.cpp (ggml CPU backend, commit pinned in engine/setup.py)
+        run: |
+          commit=$(python3 -c "import re;print(re.search(r'LLAMA_CPP_COMMIT = \"([0-9a-f]+)\"', open('engine/setup.py').read()).group(1))")
+          curl -fsSL -o /tmp/llama.zip "https://github.com/ggml-org/llama.cpp/archive/${commit}.zip"
+          unzip -q /tmp/llama.zip -d /tmp && mv "/tmp/llama.cpp-${commit}" /tmp/llama.cpp
+      - uses: actions/cache@v4
+        with:
+          path: /root/.cache/ccache
+          key: ccache-ds4-sm70-${{ github.sha }}
+          restore-keys: ccache-ds4-sm70-
+      - name: Configure
+        run: |
+          cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70 \
+            -DMAYA_NATIVE_EXPERTS=ON -DMAYA_BUILD_TESTS=OFF -DMAYA_PORTABLE=ON \
+            -DMAYA_GGML_DIR=/tmp/llama.cpp \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+      - name: Build maya-ds4
+        env:
+          CCACHE_DIR: /root/.cache/ccache
+        run: cmake --build build --target maya-ds4 -j 2
+      - name: Version
+        run: ./build/maya-ds4 --version || true
