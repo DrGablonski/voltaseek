@@ -15,7 +15,7 @@ Two Tesla V100 16 GB · two Xeon E5-2680 v4 (Broadwell) · 160 GB DDR4 · one HP
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/speed-dark.svg">
-  <img alt="Speed today vs. goal. Decode one user: stock engine 20–23 tok/s, voltaseek 42–45, goal 75–90. Decode two users total: voltaseek 76 tok/s, goal 2 × 45. Prefill on an agent turn with a cache hit: ~720 tok/s, goal at least 1,000. Long read of ~180K tokens: ~1,000 tok/s, goal at least 1,500." src="assets/speed-light.svg">
+  <img alt="Speed today vs. goal. Decode one user: stock engine 20–23 tok/s, voltaseek 42–45, goal 75–90. Decode two users total: voltaseek 69–76 tok/s (69 sustained with two real coding agents, 76 in the warm benchmark), goal 2 × 45. Prefill on an agent turn with a cache hit: ~720 tok/s, goal at least 1,000. Long read of ~180K tokens: ~1,000 tok/s, goal at least 1,500." src="assets/speed-light.svg">
 </picture>
 
 Measured on the box, Dec 17, 2026. Solid bars: `main`, which is what runs in production. Hatched: the goal. Details in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
@@ -28,10 +28,10 @@ voltaseek is a fork of [Project Maya](https://github.com/mw00/project-maya) (v1.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/decode-step-dark.svg">
-  <img alt="One decode step: 28 ms GPU work, 27 ms GPUs idle waiting for the CPU lane, 4.5 ms drafter, 2.5 ms other; target 36 ms" src="assets/decode-step-light.svg">
+  <img alt="One decode step before the decode pipeline: 28 ms GPU work, 27 ms GPUs idle waiting for the CPU lane, 4.5 ms drafter, 2.5 ms other; target 36 ms" src="assets/decode-step-light.svg">
 </picture>
 
-A decode step produces ~2.7 tokens (DSpark drafts + exact verification). Today the GPUs sit idle for almost half of every step, waiting for the CPU lane, which computes only ~11 % of the expert calls but on 2016-era cores. That is the main lever. The lane is bound by unpacking the 1–2-bit IQ weights (~17 GB/s per socket), not by DDR4 (~55 GB/s), so faster kernels and cheaper-to-decode formats for hot experts are where the time is. The engine already overlaps GPU and CPU inside each layer, but the GPU has too little of its own work there to hide the lane; beyond a shorter lane, the next step is pipelining two halves of each step so the GPU and the CPU work on different tokens at once.
+A decode step produces ~2.7 tokens (DSpark drafts + exact verification). Before the decode pipeline (chart above, Dec 17) the GPUs sat idle for almost half of every step, waiting for the CPU lane, which computes only ~11 % of the expert calls but on 2016-era cores. That is the main lever. The lane is bound by unpacking the 1–2-bit IQ weights (~17 GB/s per socket), not by DDR4 (~55 GB/s), so faster kernels and cheaper-to-decode formats for hot experts are where the time is. The engine already overlaps GPU and CPU inside each layer, but the GPU has too little of its own work there to hide the lane; beyond a shorter lane, the next step is pipelining two halves of each step so the GPU and the CPU work on different tokens at once.
 
 ## How far this hardware can go
 

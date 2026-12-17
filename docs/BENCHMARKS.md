@@ -61,6 +61,11 @@ interleaved with and without the switch, median of four each after warm-up, gree
 | One user, technical explanation | 38.8 | 38.4 (±0) |
 | One user, synthetic prompt | 54.3 | 63.8 (+17 %) |
 
+In production (from 21:26 UTC, two real coding agents, engine log): two answers decoding side by side for
+~200 s held **35.0 + 33.6 = 68.6 tok/s total** (7,689 and 6,652 tokens); per-round wall time in those runs
+49–55 ms, CPU share of expert calls ~10 %. Single answers right after the boot (expert cache still cold)
+37–66 tok/s.
+
 Outputs were token-identical in all 58 runs; draft acceptance was identical between modes. Split windows run
 without CUDA graph replay (#12). `min_rows` 3–5 gave similar results to 2, 6 was worse.
 
