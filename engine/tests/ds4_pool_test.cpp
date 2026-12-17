@@ -144,6 +144,59 @@ void caller(maya::ds4::Pool& pool, int rounds, unsigned seed) {
     }
 }
 
+// run_nodes: both pools in flight, the caller helps only the first.  One entry's gate jobs on both nodes,
+// one quant on node 0, then both nodes read the result.  Reuse the slots as soon as both waits return.
+void two_pools(int rounds) {
+    maya::ds4::Pool a(3, {}, 0), b(4, {}, 200);
+    std::mt19937 rng(43);
+    constexpr int cap = 256;
+    std::atomic<int> hit[2][cap];
+    int out[2][cap]{};
+    for (int r = 0; r < rounds && !failures.load(); ++r) {
+        const int n = (int) (rng() % (cap + 1)), gate = n / 3;
+        for (auto& row : hit)
+            for (auto& h : row) h.store(0, std::memory_order_relaxed);
+        std::atomic<int> gu{0}, q{0};
+        std::function<void(int)> f[2];
+        for (int x = 0; x < 2; ++x) {
+            f[x] = [&, x](int i) {
+                if (i < 0 || i >= n) {
+                    fail("two pools: index out of batch", i, n);
+                    return;
+                }
+                if (hit[x][i].fetch_add(1, std::memory_order_relaxed)) {
+                    fail("two pools: duplicate ticket", x, i);
+                    return;
+                }
+                if ((i & 15) == 0) std::this_thread::yield();
+                if (i < gate) {
+                    gu.fetch_add(1, std::memory_order_release);
+                } else if (i == gate) {
+                    if (x == 0) {
+                        while (gu.load(std::memory_order_acquire) < 2 * gate) std::this_thread::yield();
+                        q.store(1, std::memory_order_release);
+                    }
+                } else {
+                    while (!q.load(std::memory_order_acquire)) std::this_thread::yield();
+                }
+                out[x][i] = r + 1;
+            };
+        }
+        if (r % 127 == 0) std::this_thread::sleep_for(std::chrono::microseconds(400));
+        a.start(n, f[0]);
+        b.start(n, f[1]);
+        a.help();
+        a.wait();
+        b.wait();
+        for (int x = 0; x < 2; ++x)
+            for (int i = 0; i < cap; ++i) {
+                const int h = hit[x][i].load(std::memory_order_relaxed);
+                if (h != (i < n ? 1 : 0)) fail("two pools: wrong count", i, h);
+                else if (i < n && out[x][i] != r + 1) fail("two pools: stale output", i, r);
+            }
+    }
+}
+
 bool within(std::thread& t, std::atomic<bool>& done, int seconds) {
     const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
     while (!done.load() && std::chrono::steady_clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -177,6 +230,9 @@ int main(int argc, char** argv) {
         if (failures.load()) return 1;
         std::printf("ds4_pool_test: two callers ok\n");
     }
+    two_pools(rounds);
+    if (failures.load()) return 1;
+    std::printf("ds4_pool_test: two pools ok\n");
     {   // IoQueue: standard workers + prefetch + direct I/O (+ Windows IOCP with decoupled mem_loop)
         test_io_queue(false);
         test_io_queue(true);
