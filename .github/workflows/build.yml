@@ -1,5 +1,5 @@
-# Build maya-ds4 for Volta (sm_70, CUDA 12) and check the Python server on every push.
-# No GPU here: correctness and speed are measured on the real box (see docs/BENCHMARKS.md).
+# Build maya-ds4 for Volta (sm_70, CUDA 12), test the CPU lane and check the Python server.
+# GPU correctness and performance are measured on the real box (see docs/BENCHMARKS.md).
 name: build
 
 on:
@@ -26,6 +26,51 @@ jobs:
       - name: Byte-compile the server
         run: python -m compileall -q engine/serve
 
+  cpu-lane:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ ccache
+      - &llama-cpp
+        name: llama.cpp (ggml CPU backend, commit pinned in engine/setup.py)
+        run: |
+          commit=$(python3 -c "import re;print(re.search(r'LLAMA_CPP_COMMIT = \"([0-9a-f]+)\"', open('engine/setup.py').read()).group(1))")
+          curl -fsSL -o /tmp/llama.zip "https://github.com/ggml-org/llama.cpp/archive/${commit}.zip"
+          unzip -q /tmp/llama.zip -d /tmp && mv "/tmp/llama.cpp-${commit}" /tmp/llama.cpp
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-ds4-cpu-${{ github.sha }}
+          restore-keys: ccache-ds4-cpu-
+      - name: Configure
+        run: |
+          cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DMAYA_ENABLE_CUDA=OFF -DMAYA_NATIVE_EXPERTS=ON -DMAYA_BUILD_TESTS=ON -DMAYA_PORTABLE=ON \
+            -DMAYA_GGML_DIR=/tmp/llama.cpp \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+      - name: Build DeepSeek CPU tests and benchmarks
+        run: cmake --build build --target ds4_cpu_tests -j 4
+      - name: Test CPU lane
+        run: ctest --test-dir build --output-on-failure --no-tests=error -R ds4_
+      - name: Test IQ rows on AVX2
+        # The native kernels and DS4's own rows have separate dispatch. Leave the forced AVX-512 case above.
+        env:
+          MAYA_FORCE_AVX2: "1"
+          DS4_IQ_AVX2: "1"
+          DS4_IQ512: "0"
+          DS4_IQ_OWN: "1"
+        run: ctest --test-dir build --output-on-failure --no-tests=error -R '^ds4_iq' -E '^ds4_iq512_rows$'
+      - name: Check CPU lane against the double reference
+        run: ./build/ds4_lane_bench --check --experts 8 --formats iq1_s,iq2_xxs,iq2_xs,iq2_s
+      - name: Time CPU lane (informational)
+        run: ./build/ds4_lane_bench --experts 8 --formats iq1_s,iq2_xxs,iq2_xs,iq2_s
+
   maya-ds4:
     runs-on: ubuntu-latest
     timeout-minutes: 240
@@ -36,11 +81,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates cmake ninja-build git curl unzip python3 ccache
       - uses: actions/checkout@v4
-      - name: llama.cpp (ggml CPU backend, commit pinned in engine/setup.py)
-        run: |
-          commit=$(python3 -c "import re;print(re.search(r'LLAMA_CPP_COMMIT = \"([0-9a-f]+)\"', open('engine/setup.py').read()).group(1))")
-          curl -fsSL -o /tmp/llama.zip "https://github.com/ggml-org/llama.cpp/archive/${commit}.zip"
-          unzip -q /tmp/llama.zip -d /tmp && mv "/tmp/llama.cpp-${commit}" /tmp/llama.cpp
+      - *llama-cpp
       - uses: actions/cache@v4
         with:
           path: /root/.cache/ccache

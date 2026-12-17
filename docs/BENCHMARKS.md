@@ -29,3 +29,22 @@ Production build as of Dec 17, 2026 (routing level L1).
 - After every warm start, run one warm-up pass first.
 - Decode is noisy: control, candidate twice, control; decide against both controls. Prefill noise is ~1 %.
 - Server-side "generated in" includes time waiting for another conversation's prefill, and the anatomy line counts multi-step drafts per step. Neither is a pure decode number.
+
+## Offline CPU-lane bench (no GPU)
+
+From the repository root on x86-64 Linux with AVX2, point `MAYA_GGML_DIR` at a local llama.cpp checkout
+(`LLAMA_CPP_COMMIT` in `engine/setup.py`). The tests use synthetic weights and need no model or CUDA toolkit.
+
+```bash
+cmake -S engine -B build/cpu -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DMAYA_ENABLE_CUDA=OFF -DMAYA_NATIVE_EXPERTS=ON -DMAYA_BUILD_TESTS=ON \
+  -DMAYA_PORTABLE=ON -DMAYA_GGML_DIR=/path/to/llama.cpp
+cmake --build build/cpu --target ds4_cpu_tests -j 8
+ctest --test-dir build/cpu -j 4 --output-on-failure -R ds4_
+build/cpu/ds4_lane_bench --check --experts 8 --formats iq1_s,iq2_xxs,iq2_xs,iq2_s
+build/cpu/ds4_lane_bench --experts 8 --formats iq1_s,iq2_xxs,iq2_xs,iq2_s
+```
+
+`--check` compares the selected formats with a double-precision reference. CI timings are informational.
+For a per-socket measurement on the Broadwell box, prefix the timing command with `numactl -N0 -m0`
+and append `--threads 14`. Follow the warm-up and control order above.
