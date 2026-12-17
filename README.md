@@ -15,9 +15,9 @@ Two Tesla V100 16 GB · two Xeon E5-2680 v4 (Broadwell) · 160 GB DDR4 · one HP
 
 | | Dec 15 (stock engine) | **Dec 17 (voltaseek, in production)** | Goal |
 |---|---:|---:|---:|
-| Decode, one user | 20–23 tok/s | **42–45 tok/s** | 80–110 tok/s |
+| Decode, one user | 20–23 tok/s | **42–45 tok/s** | 75–90 tok/s (stretch 100) |
 | Decode, two users (total) | – | **~55 tok/s** | ≥ 2 × 45 tok/s |
-| Prefill, agent turn on a cache hit (~2.6K new tokens) | – | **~720 tok/s** · TTFT 3.5 s | ≥ 1,200 tok/s · TTFT < 2 s |
+| Prefill, agent turn on a cache hit (~2.6K new tokens) | – | **~720 tok/s** · TTFT 3.5 s | ≥ 1,000 tok/s · TTFT ≤ 2.5 s |
 | Long reads (~180K tokens, YOCO) | – | **~1,000 tok/s** | ≥ 1,500 tok/s |
 
 The model is ~140 GB at ~1.7 bits/weight (unsloth `UD-IQ1_M`). Only 32 GB fit in VRAM, so most experts live in system RAM and are computed by a **CPU expert lane** on two 2016 Xeons, while the GPUs run attention, the shared expert and the hottest ~10 % of routed experts. Everything else in this repo is about making that split fast: kernels, placement, overlap, speculative decoding, caching for agent workloads, and correctness under two concurrent users.
@@ -28,16 +28,16 @@ voltaseek is a fork of [Project Maya](https://github.com/mw00/project-maya) (v1.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/decode-step-dark.svg">
-  <img alt="One decode step: 28 ms GPU work, 27 ms GPUs idle waiting for the CPU lane, 4.5 ms drafter, 2.5 ms other; target 25 ms" src="assets/decode-step-light.svg">
+  <img alt="One decode step: 28 ms GPU work, 27 ms GPUs idle waiting for the CPU lane, 4.5 ms drafter, 2.5 ms other; target 36 ms" src="assets/decode-step-light.svg">
 </picture>
 
-A decode step produces ~2.7 tokens (DSpark drafts + exact verification). Today the GPUs sit idle for almost half of every step, waiting for the CPU lane, which computes only ~11 % of the expert calls but on 2016-era cores. That is the main lever, not a hardware limit: the lane runs at ~36 % of the Xeons' memory bandwidth.
+A decode step produces ~2.7 tokens (DSpark drafts + exact verification). Today the GPUs sit idle for almost half of every step, waiting for the CPU lane, which computes only ~11 % of the expert calls but on 2016-era cores. That is the main lever. The lane is bound by unpacking the 1–2-bit IQ weights (~17 GB/s per socket), not by DDR4 (~55 GB/s), so faster kernels and cheaper-to-decode formats for hot experts are where the time is.
 
 ## How far this hardware can go
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/ceiling-dark.svg">
-  <img alt="Single-user decode: 43 tok/s today, 54 with a CPU lane at memory bandwidth, 80 with CPU work hidden behind the GPUs, 105 with a leaner GPU path, physical limit 190 (unreachable)" src="assets/ceiling-light.svg">
+  <img alt="Single-user decode: 43 tok/s today, 55 with faster IQ kernels and recoded hot experts, 61 with overlap inside each layer, 75 with a leaner GPU path, 90 with better drafting, physical limit 190 (unreachable)" src="assets/ceiling-light.svg">
 </picture>
 
 The full derivation (HBM at 1,078 GB/s per GPU after a memory overclock, ~55 GB/s per NUMA node, PCIe x8/x16 latencies, 80 all-reduces per step) is in [docs/CEILING.md](docs/CEILING.md).
