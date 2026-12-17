@@ -116,6 +116,20 @@ add_executable(ds4_iq_host_test tests/ds4_iq_host_test.cpp src/ds4/ds4_iq_cpu.cp
 target_include_directories(ds4_iq_host_test PRIVATE third_party/ggml)
 target_link_libraries(ds4_iq_host_test PRIVATE maya_kernels_cpu)
 add_test(NAME ds4_iq_host_test COMMAND ds4_iq_host_test)
+# DS4_LANE_CENSUS's counters and file (src/ds4/ds4_lane_census.hpp: several threads' counts, the period, the
+# records), then tools/ds4_lane_census.py on that file (no GPU, no model)
+add_executable(ds4_lane_census_test tests/ds4_lane_census_test.cpp)
+find_package(Threads REQUIRED)
+target_link_libraries(ds4_lane_census_test PRIVATE Threads::Threads)
+add_test(NAME ds4_lane_census_test COMMAND ds4_lane_census_test ${CMAKE_CURRENT_BINARY_DIR}/ds4_lane_census_test.csv)
+set_tests_properties(ds4_lane_census_test PROPERTIES FIXTURES_SETUP ds4_lane_census)
+find_program(_ds4_python3 python3)
+if(_ds4_python3)
+  add_test(NAME ds4_lane_census_tool COMMAND ${_ds4_python3} ${CMAKE_CURRENT_SOURCE_DIR}/tools/ds4_lane_census.py
+                                             ${CMAKE_CURRENT_BINARY_DIR}/ds4_lane_census_test.csv)
+  set_tests_properties(ds4_lane_census_tool PROPERTIES FIXTURES_REQUIRED ds4_lane_census
+                       PASS_REGULAR_EXPRESSION "recode cache now: 36 roles")
+endif()
 # IQ1_S's rows with DS4_IQ1_FAST off and on, and iq1x, against the original AVX2 rows and ggml-cpu's dot bit for bit,
 # 1-8 tokens (no GPU; includes ds4_iq_cpu.cpp as ds4_iq1_bench does); --bench --threads N times them
 add_executable(ds4_iq1_fast_test tests/ds4_iq1_fast_test.cpp)

@@ -1,0 +1,128 @@
+// src/ds4/ds4_lane_census.hpp - DS4_LANE_CENSUS=<file> (off by default): what the decode CPU lane computes, per layer
+// and expert - its calls (an expert in one cpu_experts_iq call, whatever its token count), its rows (tokens) and how
+// many of the calls the recode cache served (gate / up, down) - written as CSV every DS4_LANE_CENSUS_SEC seconds (60)
+// and at exit, so tools/ds4_lane_census.py can say which formats the lane's time goes to, how hot each expert is and
+// which experts would be worth recoding per GB of RAM.  Counting only: no decision of the engine reads it.
+//
+// The file (written whole to <file>.tmp, then renamed):
+//   # ds4 lane census v1, then a header line per record kind, then
+//   L,il,gu_type,dn_type,gu_kind,dn_kind,gu_raw_bytes,dn_raw_bytes,gu_rc_bytes,dn_rc_bytes,lane_calls
+//   E,il,e,in_ram,rc_gu,rc_dn,prof,calls,rows,rc_gu_calls,rc_dn_calls
+// lane_calls: the layer's cpu_experts_iq calls (one a decode step and conversation group that has a RAM expert there);
+// bytes: an expert's whole matrices (all NUMA parts), raw as the lane reads them, rc as the recode cache holds them
+// (0: no form for that role); kinds as Q4xLayer's (1 q4x, 2 iq1x, 3 q4x16 from IQ2_XS, 4 q4x16 from IQ2_S).
+// E rows: every expert the lane computed, and every expert with a RAM copy (in_ram), computed or not.
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace maya::ds4 {
+
+class LaneCensus {
+public:
+    struct Layer {   // a layer's formats and sizes (an expert's)
+        const char* gu_type = "";
+        const char* dn_type = "";
+        int gu_kind = 0, dn_kind = 0;
+        uint64_t gu_raw = 0, dn_raw = 0, gu_rc = 0, dn_rc = 0;
+    };
+    struct Expert {   // an expert's state at the time of writing
+        bool in_ram = false, rc_gu = false, rc_dn = false;
+        uint32_t prof = 0;
+    };
+
+    /// DS4_LANE_CENSUS / MAYA_DS4_LANE_CENSUS: the file (unset or empty: off); DS4_LANE_CENSUS_SEC: seconds between
+    /// writes (60; 0: only at exit)
+    static std::string env_path() {
+        const char* v = std::getenv("MAYA_DS4_LANE_CENSUS");
+        if (v == nullptr) v = std::getenv("DS4_LANE_CENSUS");
+        return v != nullptr ? std::string(v) : std::string();
+    }
+    static double env_every_s() {
+        const char* v = std::getenv("MAYA_DS4_LANE_CENSUS_SEC");
+        if (v == nullptr) v = std::getenv("DS4_LANE_CENSUS_SEC");
+        return v != nullptr ? std::atof(v) : 60.0;
+    }
+
+    bool on() const { return nl_ > 0; }
+    void init(int n_layers, int n_exp, std::string path, double every_s, double now_ms) {
+        if (n_layers <= 0 || n_exp <= 0 || path.empty()) return;
+        nl_ = n_layers, ne_ = n_exp, path_ = std::move(path);
+        every_ms_ = every_s * 1000.0;
+        last_ms_.store((long long) now_ms, std::memory_order_relaxed);
+        const size_t n = (size_t) n_layers * (size_t) n_exp;
+        calls_.reset(new std::atomic<uint32_t>[n]);
+        rows_.reset(new std::atomic<uint32_t>[n]);
+        rcg_.reset(new std::atomic<uint32_t>[n]);
+        rcd_.reset(new std::atomic<uint32_t>[n]);
+        lcalls_.reset(new std::atomic<uint32_t>[(size_t) n_layers]);
+        for (size_t i = 0; i < n; ++i) calls_[i] = 0, rows_[i] = 0, rcg_[i] = 0, rcd_[i] = 0;
+        for (int i = 0; i < n_layers; ++i) lcalls_[(size_t) i] = 0;
+    }
+    /// one cpu_experts_iq call of layer il
+    void call(int il) {
+        if (il >= 0 && il < nl_) lcalls_[(size_t) il].fetch_add(1, std::memory_order_relaxed);
+    }
+    /// expert e of layer il in that call for n tokens; rc_gu / rc_dn: its gate / up, down from the recode cache
+    void ent(int il, int e, int n, bool rc_gu, bool rc_dn) {
+        if (il < 0 || il >= nl_ || e < 0 || e >= ne_) return;
+        const size_t i = (size_t) il * (size_t) ne_ + (size_t) e;
+        calls_[i].fetch_add(1, std::memory_order_relaxed);
+        rows_[i].fetch_add((uint32_t) n, std::memory_order_relaxed);
+        if (rc_gu) rcg_[i].fetch_add(1, std::memory_order_relaxed);
+        if (rc_dn) rcd_[i].fetch_add(1, std::memory_order_relaxed);
+    }
+    /// time for the periodic write: true for one caller a period (it writes), false for everyone else
+    bool due(double now_ms) {
+        if (!on() || every_ms_ <= 0.0) return false;
+        long long last = last_ms_.load(std::memory_order_relaxed);
+        if ((double) (now_ms - (double) last) < every_ms_) return false;
+        return last_ms_.compare_exchange_strong(last, (long long) now_ms, std::memory_order_relaxed);
+    }
+    /// the file, whole: layer(il, Layer&) and expert(il, e, Expert&) fill what the counters do not know
+    template <class LayerFn, class ExpertFn>
+    bool write(LayerFn&& layer, ExpertFn&& expert) const {
+        if (!on()) return false;
+        const std::string tmp = path_ + ".tmp";
+        std::FILE* f = std::fopen(tmp.c_str(), "w");
+        if (f == nullptr) return false;
+        std::fprintf(f, "# ds4 lane census v1\n");
+        std::fprintf(f, "# L,il,gu_type,dn_type,gu_kind,dn_kind,gu_raw_bytes,dn_raw_bytes,gu_rc_bytes,dn_rc_bytes,lane_calls\n");
+        std::fprintf(f, "# E,il,e,in_ram,rc_gu,rc_dn,prof,calls,rows,rc_gu_calls,rc_dn_calls\n");
+        for (int il = 0; il < nl_; ++il) {
+            Layer L;
+            if (!layer(il, L)) continue;
+            std::fprintf(f, "L,%d,%s,%s,%d,%d,%llu,%llu,%llu,%llu,%u\n", il, L.gu_type, L.dn_type, L.gu_kind, L.dn_kind,
+                         (unsigned long long) L.gu_raw, (unsigned long long) L.dn_raw, (unsigned long long) L.gu_rc,
+                         (unsigned long long) L.dn_rc, lcalls_[(size_t) il].load(std::memory_order_relaxed));
+            for (int e = 0; e < ne_; ++e) {
+                const size_t i = (size_t) il * (size_t) ne_ + (size_t) e;
+                const uint32_t c = calls_[i].load(std::memory_order_relaxed);
+                Expert X;
+                expert(il, e, X);
+                if (c == 0 && !X.in_ram && !X.rc_gu && !X.rc_dn) continue;
+                std::fprintf(f, "E,%d,%d,%d,%d,%d,%u,%u,%u,%u,%u\n", il, e, (int) X.in_ram, (int) X.rc_gu, (int) X.rc_dn,
+                             X.prof, c, rows_[i].load(std::memory_order_relaxed), rcg_[i].load(std::memory_order_relaxed),
+                             rcd_[i].load(std::memory_order_relaxed));
+            }
+        }
+        const bool ok = std::fflush(f) == 0 && !std::ferror(f);
+        if (std::fclose(f) != 0 || !ok) return false;
+        return std::rename(tmp.c_str(), path_.c_str()) == 0;
+    }
+
+private:
+    int nl_ = 0, ne_ = 0;
+    std::string path_;
+    double every_ms_ = 0.0;
+    std::atomic<long long> last_ms_{0};
+    std::unique_ptr<std::atomic<uint32_t>[]> calls_, rows_, rcg_, rcd_, lcalls_;
+};
+
+}  // namespace maya::ds4
