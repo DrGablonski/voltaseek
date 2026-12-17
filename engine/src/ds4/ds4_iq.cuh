@@ -87,6 +87,17 @@ bool down(const Args& a, int groups, int ne_max, cudaStream_t s);
 /// (F32 rows, ldx); down: y[local] = down(h16[local]) (F16 rows in, ldx; F32 out, ldo).  A set's experts of at most 16
 /// rows take the token kernels' form (each weight read once, the rows' inputs rounded to int8 per 32 as the token path
 /// rounds them; MAYA_DS4_NO_LIGHT=1: never), the others GEMM tiles (tensor cores on CUDA, F16 operands).
+// Scoped to one sorted prompt set. Both roles consume the same mapping
+// on the caller's stream, before the next projection reuses its scratch.
+struct GroupPlan {
+    const uint32_t* list = nullptr;
+    int ends[4] = {};
+    GroupPlan(const int* bounds, int n, int max_rows, int skip_ge, void* scratch, cudaStream_t stream);
+    ~GroupPlan();
+    void finish();
+    GroupPlan(const GroupPlan&) = delete;
+    GroupPlan& operator=(const GroupPlan&) = delete;
+};
 struct SetArgs {
     const uint8_t* wbase = nullptr;
     size_t stride = 0;

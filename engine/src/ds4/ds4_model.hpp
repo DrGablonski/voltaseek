@@ -304,6 +304,7 @@ public:
     int prompt_chunk() const;
     int pipeline_stages() const;
     /// Called from feed() while a run of chunks goes through the layers, with the tokens done so far.
+    void set_prompt_reused(bool reused);
     void set_progress(std::function<void(int64_t)> f);
     /// Asked while a run of chunks goes through the layers: true (a Stop) ends it early - one GPU after the layer it is
     /// on, several at a chunk all of them reach - and feed() returns false with cancelled() true.  The state past the
@@ -387,6 +388,9 @@ public:
     bool can_draft_multi(const int* seqs, int n) const;
     bool draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& drafts,
                      std::vector<std::vector<float>>& conf, std::string& err);
+    // After step_multi_spec, queue in run order with each request's penalties/bias set.
+    bool prepare_verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k,
+                              float min_p, uint64_t seed, uint64_t counter, std::string& err);
     bool verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                       uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err);
 
