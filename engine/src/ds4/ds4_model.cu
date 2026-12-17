@@ -335,6 +335,26 @@ std::vector<std::vector<os::Core>> node_threads() {
 // anonymous memory on one NUMA node (node < 0: wherever the first touch puts it), transparent huge pages when `thp` asks
 void* node_map(size_t bytes, int node, int n_nodes, bool thp = true) { return os::anon_alloc(bytes, node, n_nodes, thp); }
 void pin_self(int cpu) { os::pin_self(cpu); }
+#if !defined(_WIN32)
+// (DS4_DSTEST_NUMA_LANE) this thread's CPU affinity: read it, ask whether it is one CPU, set one, put it back
+bool affinity_save(cpu_set_t& out) {
+    CPU_ZERO(&out);
+    return sched_getaffinity(0, sizeof out, &out) == 0;
+}
+bool affinity_is_one(const cpu_set_t& s, int cpu) {
+    if (cpu < 0 || cpu >= CPU_SETSIZE || !CPU_ISSET(cpu, &s)) return false;
+    for (int c = 0; c < CPU_SETSIZE; ++c)
+        if (CPU_ISSET(c, &s) && c != cpu) return false;
+    return true;
+}
+void affinity_pin_one(int cpu) {
+    cpu_set_t s;
+    CPU_ZERO(&s);
+    CPU_SET(cpu, &s);
+    sched_setaffinity(0, sizeof s, &s);
+}
+void affinity_restore(const cpu_set_t& s) { sched_setaffinity(0, sizeof s, &s); }
+#endif
 // ZFS's reclaimable ARC is omitted from Linux MemAvailable (as in Maya's GLM path).
 // Count only bytes above its floor; the cgroup limits below still cap the result.
 uint64_t zfs_arc_reclaimable() {
@@ -1284,6 +1304,24 @@ struct Model::Impl {
     std::vector<Dev> devs;
     std::vector<Layer> L;
     std::vector<Src> srcs;
+    // DS4_DSTEST_DMA_TRACE (Model::dma_trace): the PCIe bytes a run copies, per CUDA device (0..15) and kind
+    // (0 Host->GPU experts, 1 CPU lane input, 2 CPU lane output, 3 Peer/All-Reduce) in two phases (0 Prefill, 1 Decode);
+    // enabled only while the switch is on (dma_add returns at once otherwise), reset per request (dma_trace_reset).
+    static constexpr int kDmaDevs = 16, kDmaKinds = 4;
+    struct DmaBank {
+        std::atomic<uint64_t> bytes[kDmaDevs][2][kDmaKinds];
+        DmaBank() {
+            for (auto& p : bytes) for (auto& ph : p) for (auto& v : ph) v.store(0, std::memory_order_relaxed);
+        }
+    } dma_bank;
+    std::atomic<bool> dma_enabled{false};
+    std::atomic<int> dma_phase{0};
+    void dma_add(int dev, int kind, size_t bytes) {
+        if (!dma_enabled.load(std::memory_order_relaxed) || bytes == 0) return;
+        const int ph = dma_phase.load(std::memory_order_relaxed);
+        if (dev >= 0 && dev < kDmaDevs && kind >= 0 && kind < kDmaKinds)
+            dma_bank.bytes[dev][ph][kind].fetch_add((uint64_t) bytes, std::memory_order_relaxed);
+    }
     std::vector<Group> groups;
     std::vector<std::unique_ptr<Worker>> workers;   // threads mode: one per device
     bool par = false;                 // threads mode (the windows: decode)
@@ -1818,6 +1856,10 @@ struct Model::Impl {
     // or before pos and holds the state of the conversation's own tokens up to it
     std::vector<Check> mk;
     uint64_t mark_clock = 0;
+    // DS4_DSTEST_CANCEL_KEEP: the state at the read's piece boundary ahead of the running piece (resume_snap before
+    // a run of chunks; a Stop keeps it as a mark at resume.pos and restores the state there, so the next prompt a
+    // request's piece read so far shares reads on from that point instead of reading it again)
+    Check resume;   // (resume.pos: the boundary, -1: none)
     bool slot_held = false;           // slot_save took this state and nothing has changed it since
     // --parallel (Options::seqs > 1): every conversation's state.  The bound one's host state lives in the fields above
     // (pos, toks, ctoks, ck, mk, slot_held) and its device buffers in the layers and the sources; seq_park() moves that
@@ -7393,6 +7435,7 @@ struct Model::Impl {
     // region read into pinned staging)
     bool stream_expert(const Layer& l, int m, int e, uint8_t* dst, cudaStream_t cs, std::string& err,
                        const uint8_t* src = nullptr) {
+        const Dev& td = devs[(size_t) member(l, m).dev];   // DS4_DSTEST_DMA_TRACE: the member that receives it
         if (l.lay.fmt == gg::kFmtMXFP4) {   // the blob, or member m's rows / blocks: from `src` (the expert read into
             // pinned staging as its blob) or from the file's mapping
             // Copied GGUF experts hold whole matrix rows on each NUMA node. mx_mat() is only
@@ -7414,6 +7457,7 @@ struct Model::Impl {
                         : cudaMemcpy2DAsync(to, out_pitch, from, pitch, width, (size_t) (hi - lo),
                                             cudaMemcpyHostToDevice, cs);
                     if (status != cudaSuccess) return false;
+                    dma_add(td.id, 0, (size_t) (hi - lo) * width);   // DS4_DSTEST_DMA_TRACE: H2D
                 }
                 return true;
             };
@@ -7434,6 +7478,7 @@ struct Model::Impl {
                 }
                 ok = ok && copy_rows(2, dst + x.hlay.trellis[2], dh, 0, g.dim, d0, dh);
             }
+            if (ok && src != nullptr) dma_add(td.id, 0, l.blob);   // DS4_DSTEST_DMA_TRACE: the whole blob
             if (!ok) err = "streaming layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
             return ok;
         }
@@ -7442,14 +7487,19 @@ struct Model::Impl {
             const bool ok = cudaMemcpyAsync(dst, parts[0] + (size_t) m * l.hblob, l.hblob,
                                              cudaMemcpyHostToDevice, cs) == cudaSuccess;
             if (!ok) err = "streaming packed layer " + std::to_string(l.il) + " expert " + std::to_string(e);
+            else dma_add(td.id, 0, l.hblob);   // DS4_DSTEST_DMA_TRACE: H2D (packed layout)
             return ok;
         }
         const int D = g.dim, FF = g.ff;
         auto cp2 = [&](uint8_t* d0, size_t dp, const uint8_t* s0, size_t sp, size_t w, size_t h) {
-            return cudaMemcpy2DAsync(d0, dp, s0, sp, w, h, cudaMemcpyHostToDevice, cs) == cudaSuccess;
+            const bool ok2 = cudaMemcpy2DAsync(d0, dp, s0, sp, w, h, cudaMemcpyHostToDevice, cs) == cudaSuccess;
+            if (ok2) dma_add(td.id, 0, w * h);   // DS4_DSTEST_DMA_TRACE: H2D (pieces)
+            return ok2;
         };
         auto cp = [&](uint8_t* d0, const uint8_t* s0, size_t n) {
-            return cudaMemcpyAsync(d0, s0, n, cudaMemcpyHostToDevice, cs) == cudaSuccess;
+            const bool ok2 = cudaMemcpyAsync(d0, s0, n, cudaMemcpyHostToDevice, cs) == cudaSuccess;
+            if (ok2) dma_add(td.id, 0, n);   // DS4_DSTEST_DMA_TRACE: H2D (pieces)
+            return ok2;
         };
         bool ok = true;
         if (NH == 1) {   // one part: the whole expert in exllamav3's layout, its pieces at hl's offsets
@@ -7702,8 +7752,11 @@ struct Model::Impl {
     }
     bool copy_streamed(const Layer& l, int mi, int e, const uint8_t* si, uint8_t* dst, cudaStream_t cs,
                        std::string& err, bool pooled = false) {
+        const Dev& td = devs[(size_t) member(l, mi).dev];   // DS4_DSTEST_DMA_TRACE: the member that receives it
         auto cp = [&](uint8_t* to, const uint8_t* from, size_t n) {
-            return cudaMemcpyAsync(to, from, n, cudaMemcpyHostToDevice, cs) == cudaSuccess;
+            const bool ok2 = cudaMemcpyAsync(to, from, n, cudaMemcpyHostToDevice, cs) == cudaSuccess;
+            if (ok2) dma_add(td.id, 0, n);   // DS4_DSTEST_DMA_TRACE: H2D
+            return ok2;
         };
         bool ok = true;
         if (pooled) {   // (staged out of the helper's pool as the slot's layout)
@@ -8908,6 +8961,7 @@ struct Model::Impl {
         for (int r = 0; r < T; r += c.C) {
             const size_t off = (size_t) r * g.dim, n = (size_t) std::min(T - r, c.C) * g.dim;
             CK(cudaMemcpyAsync(c.y, c.cc_out + off, n * sizeof(float), cudaMemcpyHostToDevice, s));
+            dma_add(d.id, 2, n * sizeof(float));   // DS4_DSTEST_DMA_TRACE: CPU lane's output, H2D
             add_rows_into(c.acc + off, xsum ? c.acc64 + off : nullptr, c.y, n, s);
         }
         kick(s);
@@ -9000,6 +9054,7 @@ struct Model::Impl {
             const int nr = std::min(strip, T - r0);
             const size_t off = (size_t) r0 * D;
             CK(cudaMemcpyAsync(c.y, c.cc_out + off, (size_t) nr * D * sizeof(float), cudaMemcpyHostToDevice, s));
+            dma_add(d.id, 2, (size_t) nr * D * sizeof(float));   // DS4_DSTEST_DMA_TRACE: CPU lane's output, H2D
             add_rows_into(c.acc + off, xsum ? c.acc64 + off : nullptr, c.y, (size_t) nr * D, s);
         }
         kick(s);
@@ -12775,6 +12830,9 @@ struct Model::Impl {
         slot_held = false;
         ck[0].pos = ck[1].pos = ck[2].pos = -1;
         mk.clear();
+        resume.pos = -1;
+        resume.win.clear();
+        resume.comp.clear();
         for (Layer& l0 : L)
             for (int m = 0; m < l0.nm; ++m) {
                 Layer& l = member(l0, m);
@@ -12941,6 +12999,27 @@ struct Model::Impl {
         for (Check& x : mk)   // (a mark gone back to: in use)
             if (x.pos == pos) x.used = ++mark_clock;
         return true;
+    }
+
+    // DS4_DSTEST_CANCEL_KEEP: the state at the read's piece boundary ahead of the running piece (resume_snap before
+    // a run of chunks; a Stop keeps it as a mark at resume.pos and restores the state there, so the next prompt a
+    // request's piece read so far shares reads on from that point instead of reading it again)
+    void resume_snap() {
+        if (part_link()) return;   // (a remote part: no resume point)
+        snap_into(resume);   // resume.pos = pos; (the copy done before the next run writes the rings)
+    }
+    bool keep_resume() {
+        if (part_link() || resume.pos <= 0 || resume.pos > pos || marks_cap() <= 0) return false;
+        const int64_t at = resume.pos;
+        if (Check* c = mark_room(at, false)) {   // (a mark at the boundary kept already: the same state)
+            c->pos = at;
+            c->win = std::move(resume.win);
+            c->comp = std::move(resume.comp);
+        }
+        resume.pos = -1;
+        resume.win.clear();
+        resume.comp.clear();
+        return restore(at);   // (the rings at the boundary; the tokens and the position stay there)
     }
 
     // ---- the kept conversations (a slot): the state out of the model and back, through a file or a host buffer.
@@ -13982,6 +14061,42 @@ struct Model::Impl {
     }
 
     void run_nodes(int n, const std::function<void(int)>* f, int ph = -1) {
+        // DS4_DSTEST_NUMA_LANE=1 (MAYA_DS4_DSTEST_NUMA_LANE; diagnose only, off by default): the caller helps part 0
+        // next to its workers.  Part 0's rows lie in node 0's RAM (node_map(bytes, X, NH)) and its workers are pinned
+        // to node 0's cores (ds4_pool.hpp's Pool), but the caller is only pinned on the service thread (the engine's
+        // constructor).  A prompt read on the caller's own thread (or any other caller) helps part 0 from whichever
+        // socket it sits on - part 0's rows across QPI.  Here its thread is pinned to node 0's reserved CPU (`svc`,
+        // the one out of part 0's workers) for the help and put back on the way out.  Every job's rows and its sum
+        // are the same, whichever thread runs them: the output is bit for bit the same.
+        static const bool numa_lane_on = [] {
+            const char* v = ds4_env("DS4_DSTEST_NUMA_LANE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+#if !defined(_WIN32)
+        const int helper_cpu = cores.empty() || cores[0].empty() ? -1 : cores[0][0];   // (part 0's reserved CPU)
+#else
+        (void) numa_lane_on;   // (Windows: sched_setaffinity is not there - the switch is a no-op)
+#endif
+        const auto help = [&] {
+#if !defined(_WIN32)
+            if (numa_lane_on && helper_cpu >= 0) {
+                cpu_set_t prev;
+                if (affinity_save(prev) && !affinity_is_one(prev, helper_cpu)) {
+                    affinity_pin_one(helper_cpu);
+                    static bool said = false;   // (once: the switch took) - and see what the helper's thread is
+                    if (!said) {
+                        said = true;
+                        std::fprintf(stderr, "ds4: NUMA lane (DS4_DSTEST_NUMA_LANE): the part-0 helper pinned on CPU %d\n",
+                                     helper_cpu);
+                    }
+                    pools[0]->help();
+                    affinity_restore(prev);
+                    return;
+                }
+            }
+#endif
+            pools[0]->help();
+        };
         static const bool stats = std::getenv("DS4_CPU_STATS") != nullptr;
         if (stats && ph >= 0) {   // (each job's own time, summed: the phase's work beside its wall time)
             std::function<void(int)> g[4];
@@ -13995,12 +14110,12 @@ struct Model::Impl {
                     cpu_job_n[ph].fetch_add(1, std::memory_order_relaxed);
                 };
             for (int X = 0; X < NH; ++X) pools[(size_t) X]->start(n, g[X]);
-            pools[0]->help();
+            help();
             for (int X = 0; X < NH; ++X) pools[(size_t) X]->wait();
             return;
         }
         for (int X = 0; X < NH; ++X) pools[(size_t) X]->start(n, f[X]);
-        pools[0]->help();
+        help();
         for (int X = 0; X < NH; ++X) pools[(size_t) X]->wait();
     }
 
@@ -15207,6 +15322,7 @@ struct Model::Impl {
                     checked(cudaMemcpyAsync(sat(l, x, l.spare_vram, x.hblob),
                                             l.hh[(size_t) sw.in][0] + offset, x.hblob,
                                             cudaMemcpyHostToDevice, cs));
+                    dma_add(devs[(size_t) x.dev].id, 0, x.hblob);   // DS4_DSTEST_DMA_TRACE: H2D expert (spare)
                     if (!off_turn(x.dev, cs)) {
                         drain();
                         return;
@@ -15239,6 +15355,7 @@ struct Model::Impl {
                         blob_to_half(l, B.a, m, B.h);
                         if (!off_turn(x.dev, cs)) return;
                         cudaMemcpyAsync(sat(l, x, l.spare_vram, x.hblob), B.h, x.hblob, cudaMemcpyHostToDevice, cs);
+                        dma_add(devs[(size_t) x.dev].id, 0, x.hblob);   // DS4_DSTEST_DMA_TRACE: H2D expert (spare)
                         cudaStreamSynchronize(cs);
                         if (file_experts) continue;
                         if (!off_turn(x.dev, cs)) return;
@@ -19754,6 +19871,10 @@ struct Model::Impl {
                     if (store && store->counts().misses.load(std::memory_order_relaxed) != misses0) lt.warm = false;
                     if (T > 1 && nslots != (int) ents.size()) lt.warm = false;   // (multi-token reuse: not a 1-tok/expert CPU sample)
                     const int D = g.dim;
+                    // DS4_DSTEST_DMA_TRACE: the CPU lane's input x (host-mapped: written by the device, read by the lane)
+                    // and its answer (host-mapped: written by the lane, read back by the device) cross the PCIe link in
+                    // proportion to the rows the lane computes - T rows x D floats each way
+                    dma_add(devs[(size_t) l.dev].id, 1, (size_t) T * D * 4);
                     // (DS4_LANE_PARITY: each slot's output as its pick's own part - the device sums it in the pick's
                     //  place, as it would have summed the expert from its VRAM; no weighted sum here.  A tensor-parallel
                     //  layer: a part a member, each member's own row of the picks)
@@ -19789,6 +19910,7 @@ struct Model::Impl {
                     if (sample) sample->report(l.il, nslots, (int) ents.size(), tc, stop);
                     st.cpu_experts += nslots;
                     if (l.mtp) st.draft_cpu += nslots;
+                    dma_add(devs[(size_t) l.dev].id, 2, (size_t) T * (size_t) g.dim * 4);   // DS4_DSTEST_DMA_TRACE: the lane's answer
                 }
                 if (lc >= 0) lane_answer(ln_cls[(size_t) lc], lt);
                 if (hon) {
@@ -22910,6 +23032,7 @@ struct Model::Impl {
 #endif
     }
     void window_allreduce(Dev& d, float* buf, int n, int mi, const ArGroup& ag, cudaStream_t s) {
+        if (ag.nm > 1) dma_add(d.id, 3, (size_t) n * 4 * (size_t) (ag.nm - 1));   // DS4_DSTEST_DMA_TRACE: peer/AR of
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         Group& G = groups[(size_t) d.grp];
         if (window_peer(d, n)) {
@@ -22928,6 +23051,8 @@ struct Model::Impl {
     }
     void chunk_allreduce_on(Dev& d, Chunk& c, const ArGroup& ab, int mi, float* buf, int n, cudaStream_t s,
                             ArAux& aux) {
+        if (ab.nm > 1) dma_add(d.id, 3, (size_t) n * 4 * (size_t) (ab.nm - 1));   // DS4_DSTEST_DMA_TRACE: peer/AR of
+
         static const bool dma = [] {
             const char* e = std::getenv("DS4_AR_DMA");
             return e == nullptr || std::atoi(e) != 0;
@@ -23053,7 +23178,10 @@ struct Model::Impl {
             if (nm > 1) {
                 // The DMA helper uses the same FP16 sums; keep F32 and two-member reductions unchanged.
                 if (flow_ar_dma && nm > 2) chunk_allreduce(d, c, ab, mi, T * D, s);
-                else allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
+                else {
+                    if (nm > 1) dma_add(d.id, 3, (size_t) T * D * 4 * (size_t) (nm - 1));   // DS4_DSTEST_DMA_TRACE: peer/AR of
+                    allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
+                }
             }
             ablate(d, c.acc, T, wp, s);
             hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
@@ -23466,6 +23594,7 @@ struct Model::Impl {
                 return false;
             }
             CK(cudaMemcpyAsync(c.cc_x + (size_t) xw_off * D, c.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, s));
+            dma_add(devs[(size_t) c.dev].id, 1, (size_t) T * D * 4);   // DS4_DSTEST_DMA_TRACE: CPU lane's input, D2H
             CK(cudaMemcpyAsync(c.cc_ridx + (size_t) xw_off * kPicks, c.ridx, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, s));
             CK(cudaMemcpyAsync(c.cc_rw + (size_t) xw_off * kPicks, c.rw, (size_t) T * kPicks * 4, cudaMemcpyDeviceToHost, s));
         }
@@ -31226,6 +31355,36 @@ Model::Tiers Model::tiers() const {
     t.ram_gb = t.ram * t.cpu_blob / 1e9;
     t.disk_gb = std::max(0, t.cpu - t.ram) * t.cpu_blob / 1e9;
     return t;
+}
+
+void Model::resume_snap() { p_->resume_snap(); }
+bool Model::keep_resume() { return p_->keep_resume(); }
+void Model::dma_trace(bool on) {
+    if (p_ != nullptr) p_->dma_enabled.store(on, std::memory_order_relaxed);
+}
+void Model::dma_trace_phase(int phase) {
+    if (p_ != nullptr) p_->dma_phase.store(phase, std::memory_order_relaxed);
+}
+void Model::dma_trace_reset() {
+    if (p_ == nullptr) return;
+    for (auto& by_dev : p_->dma_bank.bytes)
+        for (auto& by_ph : by_dev)
+            for (auto& v : by_ph) v.store(0, std::memory_order_relaxed);
+}
+std::vector<Model::DmaTotals> Model::dma_trace_totals() const {
+    std::vector<DmaTotals> out;
+    if (p_ == nullptr) return out;
+    out.reserve(p_->devs.size());
+    for (const Dev& d : p_->devs) {
+        if (d.id < 0 || d.id >= Impl::kDmaDevs) continue;
+        DmaTotals t;
+        t.gpu = d.id;
+        for (int ph = 0; ph < 2; ++ph)
+            for (int k = 0; k < DmaKinds; ++k)
+                t.bytes[ph][k] = p_->dma_bank.bytes[d.id][ph][k].load(std::memory_order_relaxed);
+        out.push_back(t);
+    }
+    return out;
 }
 
 }  // namespace maya::ds4

@@ -1984,6 +1984,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         int64_t tail_at = -1;
         double ms_main = 0.0, ms_tail = 0.0;
         bool tail_batched = false;
+        const char* rc_from = "none";   // DS4_DSTEST_DMA_TRACE: the reuse taken (state / slot / prefix / restore / none)
     };
     // MAYA_DS4_RESTORE_TAIL_AUTO (1): the tail point is left out where its cost is measured higher than reading its
     // tokens again; 0: kept on every read that reaches it, as before
@@ -2307,6 +2308,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         }
         P.next_cut = 0;
         if (!cuts.empty() && cuts[0].pos == (int64_t) from) m.mark(cuts[P.next_cut++].shared);   // (the state as it is)
+        P.rc_from = rc_from;   // DS4_DSTEST_DMA_TRACE: the grouping the turn's DMA line names
         return true;
     };
     // the prompt's next `piece` tokens (or the rest) in windows (PP <read> <total> <ms> <tok/s> <reuse> every 64
@@ -2319,6 +2321,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const double t0 = P.t0;
         const size_t start = P.done;
         int64_t beat_at = -1;   // (the run's progress at the last beat)
+        // DS4_DSTEST_CANCEL_KEEP=1 (MAYA_DS4_DSTEST_CANCEL_KEEP; diagnose only, off by default): a Stop during the read
+        // keeps the state at the boundary of the last whole piece as a restore point and restores the rings there, so
+        // the next prompt that shares the tokens read so far continues from that boundary instead of reading them again
+        static const bool cancel_keep_on = [] {
+            const char* v = ds4_env("DS4_DSTEST_CANCEL_KEEP");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
         // (a run of chunks: each one through every layer)
         const std::function<void(int64_t)> progress = [&](int64_t d) {
             // (a beat only when it moved: the run calls this every 50 ms with what is done so far - a wedged chunk run
@@ -2345,6 +2354,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         bool ok = true, stopped = false;
         while (ok && P.done < total) {
             if (stop_now()) {
+                // (the state is whole at the boundary P.done: the snapshot for the kept restore point, if it moves)
+                if (cancel_keep_on && P.done > from) m.resume_snap();   // DS4_DSTEST_CANCEL_KEEP: die Stück-Grenze
                 stopped = true;
                 break;
             }
@@ -2387,6 +2398,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             const bool fin = P.done + n == total;
             if (!fin && P.done + n == upto && P.pics.empty())
                 m.engram_hint((int64_t) upto, r.ids.data(), (int) (total - upto));
+            // DS4_DSTEST_CANCEL_KEEP: the state at the boundary P.done, ahead of the piece about to run (a Stop ends
+            // the run half way through it: the snapshot is the whole state a read up to P.done leaves)
+            if (cancel_keep_on && P.done > from) m.resume_snap();   // DS4_DSTEST_CANCEL_KEEP: der Zustand bei P.done
             size_t took = n;   // (fewer: a yield - the model ended the run early, the rest a later piece's)
             const double f0 = P.tail_at >= 0 ? now_ms() : 0.0;   // (TailCost: the run's wall time)
             if (!inner.empty()) {
@@ -2449,13 +2463,32 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         m.set_progress(nullptr);
         if (stopped || (!ok && m.cancelled())) {
             m.set_images({});
-            const bool back = from > 0 && m.restore((int64_t) from) && (size_t) m.pos() == from;
-            if (!back) {
-                m.reset();
-                held.clear();
+            // DS4_DSTEST_CANCEL_KEEP: the state at the last whole piece's boundary kept as a restore point (the tokens
+            // read so far stay in the state; the partial piece's rings are moved back there), so the next prompt that
+            // shares those tokens continues from there (the old way: back to the state before the prompt)
+            bool kept = false;
+            if (cancel_keep_on && P.done > from) kept = m.keep_resume();   // DS4_DSTEST_CANCEL_KEEP: der Wiederaufsetzungspunkt
+            bool back = false;
+            if (!kept) {
+                back = from > 0 && m.restore((int64_t) from) && (size_t) m.pos() == from;
+                if (!back) {
+                    m.reset();
+                    held.clear();
+                }
+            } else {
+                // (the pictures the state holds up to the boundary: the kept ones and this prompt's that the KV has)
+                std::vector<Pic> nh;
+                nh.reserve(held.size() + P.pics.size());
+                for (const Pic& x : held)
+                    if (x.len > 0 && (size_t) x.start + x.len <= P.from && !pic_same(P.pics, x)) nh.push_back(x);
+                for (const Pic& x : P.pics)
+                    if (x.len > 0 && (size_t) x.start < P.done) nh.push_back(x);   // (rows: start .. P.done)
+                held = std::move(nh);
             }
             std::fprintf(stderr, "maya ds4 serve: stopped while reading the prompt of %zu tokens, after %.0f ms%s\n",
-                         total, now_ms() - t0, back ? "; the conversation before it is kept" : "");
+                         total, now_ms() - t0,
+                         kept ? "; the tokens read so far are kept as a restore point, the next prompt that shares them reads on from it"
+                              : back ? "; the conversation before it is kept" : "");
             end_note();
             std::printf("DONE%s 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0 tllx_read=%zu\n", tag.c_str(), total, now_ms() - t0, from, P.done - from);
             std::fflush(stdout);
@@ -2501,6 +2534,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         return true;
     };
     const bool multi = m.seq_count() > 1;
+    // DS4_DSTEST_DMA_TRACE=1 (MAYA_DS4_DSTEST_DMA_TRACE; diagnose only, off by default): one line per turn with the
+    // bytes copied over PCIe, by GPU and by kind (host->GPU experts, CPU lane's input / output, peer / all-reduce),
+    // split into the prompt's read and the decode, grouped by how the turn took the state (from=state / slot / prefix
+    // / restore / none)
+    static const bool dma_trace_on = [] {
+        const char* v = ds4_env("DS4_DSTEST_DMA_TRACE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    m.dma_trace(dma_trace_on);
     while (!multi) {   // one conversation: a request at a time
         end_if_broken();   // (the last request's DONE is out, on every path that ended it)
         g_busy.store(false);   // (waiting for a request: no watchdog)
@@ -2525,6 +2567,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         }
         const double tr_parsed = now_ms();
         m.begin_request();   // (DISK_SKIP_AUTO: between requests only)
+        if (dma_trace_on) m.dma_trace_reset();   // DS4_DSTEST_DMA_TRACE: the turn's counters start here
         if (dc != nullptr) {
             dc->sync(m.live_tune_gen());
             dc->prune_live((int) m.live_knob("DS4_DRAFT_PRUNE", -1));
@@ -2535,7 +2578,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // counter ran on across requests: a seed was not reproducible); without one the stream runs on as before
         if (r.seed != 0) counter = 0;
         Prompt P;
+        m.dma_trace_phase(0);   // DS4_DSTEST_DMA_TRACE: the state's take-back (restore / slot / prefix) and the prompt's read
         if (!prompt_in(r, geni, "", [&in] { return in.stop.load(); }, P)) continue;
+        m.dma_trace_phase(1);   // DS4_DSTEST_DMA_TRACE: the decode from here on
         const double t0 = P.t0;
         const maya::ds4::Stats s0 = P.s0;
         const size_t from = P.from;
@@ -2653,6 +2698,36 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         //  the checkpoint at this prompt's end)
         stat_line();
         const double t2 = now_ms();
+        if (dma_trace_on) {   // DS4_DSTEST_DMA_TRACE: one line a turn - prefill and decode, every GPU, grouped by rc_from
+            const std::vector<maya::ds4::Model::DmaTotals> dt = m.dma_trace_totals();
+            std::string sb;
+            char nb[192];
+            std::snprintf(nb, sizeof nb, "ds4 dma-trace rid=%lld from=%s prefill{", (long long) r.rid, P.rc_from);
+            sb += nb;
+            for (size_t i = 0; i < dt.size(); ++i) {
+                const auto& t = dt[i];
+                std::snprintf(nb, sizeof nb, "%sgpu%d h2d_exp=%llu lane_in=%llu lane_out=%llu peer=%llu",
+                              i == 0 ? "" : "; ", t.gpu,
+                              (unsigned long long) t.bytes[0][maya::ds4::Model::DmaH2dExperts],
+                              (unsigned long long) t.bytes[0][maya::ds4::Model::DmaLaneIn],
+                              (unsigned long long) t.bytes[0][maya::ds4::Model::DmaLaneOut],
+                              (unsigned long long) t.bytes[0][maya::ds4::Model::DmaPeer]);
+                sb += nb;
+            }
+            sb += "} decode{";
+            for (size_t i = 0; i < dt.size(); ++i) {
+                const auto& t = dt[i];
+                std::snprintf(nb, sizeof nb, "%sgpu%d h2d_exp=%llu lane_in=%llu lane_out=%llu peer=%llu",
+                              i == 0 ? "" : "; ", t.gpu,
+                              (unsigned long long) t.bytes[1][maya::ds4::Model::DmaH2dExperts],
+                              (unsigned long long) t.bytes[1][maya::ds4::Model::DmaLaneIn],
+                              (unsigned long long) t.bytes[1][maya::ds4::Model::DmaLaneOut],
+                              (unsigned long long) t.bytes[1][maya::ds4::Model::DmaPeer]);
+                sb += nb;
+            }
+            sb += "}";
+            std::fprintf(stderr, "%s\n", sb.c_str());
+        }
         if (turn_trace)
             std::fprintf(stderr, "maya ds4 serve: trace got=%.1f parsed=%.1f read_start=%.1f read_end=%.1f first_t=%.1f end=%.1f\n",
                          tr_got, tr_parsed, t0, t1, tr_first, t2);

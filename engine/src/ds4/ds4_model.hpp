@@ -408,6 +408,11 @@ public:
     /// besides the three above: restore() and a slot go back to these too.  At most marks_cap() a conversation
     /// (MAYA_DS4_RESTORE_POINTS, 4; 0: none kept), the least recently used giving way; each check_bytes() of host RAM.
     void mark(bool shared = false);
+    /// DS4_DSTEST_CANCEL_KEEP: the state at the read's piece boundary ahead of the running piece (resume_snap before
+    /// a run of chunks); a Stop keeps it as a restore point at that boundary and restores the state there (keep_resume),
+    /// so the next prompt a request's piece read so far shares reads on from that point instead of reading it again.
+    void resume_snap();
+    bool keep_resume();
     int marks_cap() const;
     size_t check_bytes() const;
     /// The positions restore() can go back to, latest first (a slot keeps them: it can be taken back at any of them).
@@ -494,6 +499,21 @@ public:
         double disk_gb = 0;   // the CPU lane's experts neither copied nor read ahead into RAM: on the SSD only
     };
     Tiers tiers() const;
+
+    /// DS4_DSTEST_DMA_TRACE=1 (MAYA_DS4_DSTEST_DMA_TRACE, diagnose only): the bytes the run copied over PCIe
+    /// (0 host->GPU experts, 1 CPU lane's input, 2 CPU lane's output, 3 peer/all-reduce), per GPU and per phase
+    /// (0 Prefill, 1 Decode); the switch is off by default (dma_add returns at once, every number stays 0).  The
+    /// caller turns it on once, sets the phase (reset before a prompt's read, 1 after it and around the decode),
+    /// resets per request, and reads the totals at the turn's end.
+    enum DmaKind { DmaH2dExperts = 0, DmaLaneIn = 1, DmaLaneOut = 2, DmaPeer = 3, DmaKinds = 4 };
+    struct DmaTotals {
+        int gpu = -1;            // the CUDA device id
+        uint64_t bytes[2][DmaKinds] = {};   // [Prefill, Decode][kind]
+    };
+    void dma_trace(bool on);
+    void dma_trace_phase(int phase);   // 0 Prefill, 1 Decode
+    void dma_trace_reset();
+    std::vector<DmaTotals> dma_trace_totals() const;
 
     struct Impl;
 
