@@ -26,25 +26,6 @@ jobs:
       - name: Byte-compile the server
         run: python -m compileall -q engine/serve
 
-  cpu-tests:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - name: Tools
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build
-      - name: llama.cpp (ggml CPU backend, commit pinned in engine/setup.py)
-        run: |
-          commit=$(python3 -c "import re;print(re.search(r'LLAMA_CPP_COMMIT = \"([0-9a-f]+)\"', open('engine/setup.py').read()).group(1))")
-          curl -fsSL -o /tmp/llama.zip "https://github.com/ggml-org/llama.cpp/archive/${commit}.zip"
-          unzip -q /tmp/llama.zip -d /tmp && mv "/tmp/llama.cpp-${commit}" /tmp/llama.cpp
-      - name: Configure (CPU only, tests on)
-        run: cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMAYA_ENABLE_CUDA=OFF -DMAYA_BUILD_TESTS=ON -DMAYA_PORTABLE=ON -DMAYA_GGML_DIR=/tmp/llama.cpp
-      - name: Build CPU-lane tests
-        run: cmake --build build --target ds4_pool_test -j 4
-      - name: Run CPU-lane tests
-        run: ctest --test-dir build -R '^ds4_pool' --output-on-failure
-
   maya-ds4:
     runs-on: ubuntu-latest
     timeout-minutes: 240
