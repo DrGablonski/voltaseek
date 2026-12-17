@@ -26,6 +26,7 @@
 // leaves this one past one of them goes back to it (ds4_marks.hpp).  `logprobs=<k>` (0 .. 20) asks for an
 // `LP <id> <logprob> <id>:<logprob> ...` line after each T line: the token's log-probability and its row's k most likely
 // (ds4_logprobs.hpp; INFO logprobs=20 says the engine has them).
+#include "ds4_opt15.hpp"
 #include "ds4_evt.hpp"
 #include "ds4_logprobs.hpp"
 #include "ds4_marks.hpp"
@@ -141,6 +142,7 @@ void usage() {
                  "            [--ablate-default on|off]]   (--serve: GEN ablate=0|1 per request)\n"
                  "           (--ids I,J,... | @FILE [--images FILE] [--n N] [--dump-logits FILE] | --ppl FILE | --serve\n"
                  "           | --encode-image FILE.rgb --size WxH --dump-image OUT)\n"
+                 "maya-ds4 --pack ... --parallel 2 --opt15-check --ids @FILE [--n N] [--dump-logits FILE]\n"
                  "maya-ds4 --pack <model>/maya-ds4 --pack-info [--expert-profile FILE]   the pack described: no GPU, no "
                  "weights read\n"
                  "maya-ds4 --version   the release and the commit it was built from\n"
@@ -761,6 +763,8 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             routed = lk->policy.prefer_sampling(lk->t_mtp, k, lk->cur().last_match());
         if (routed) ++lk->declined;
         const bool argmax = (k > 0 && !routed) || (lk != nullptr && lookup_cfg().extend == 2);
+        // The optimistic tail bound is for the global optimum, not prefix decisions.
+        if (DS4_OPT15(CAUSAL_DRAFT) && !argmax && m.can_sample_drafts(temperature)) need_more = {};
         if (!m.draft(tok, drafts, conf, err, temperature, top_p, top_k, min_p, seed, counter, max_n, conf_min,
                      dc_win ? 0.0f : cum_min, argmax ? 1 : 0, need_more))
             return false;
@@ -777,7 +781,11 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
                 ++n;
             double q[maya::spec::DraftPolicy::kMaxT];
             dc->alone.chain(conf.data(), n, q);
-            keep = dc->alone.window(q, n, room) - 1;
+            if (DS4_OPT15(CAUSAL_DRAFT) && m.drafts_sampled()) {
+                // q[i] only sees draws before i. Never revoke a prefix (including a
+                // cost probe) because a later confidence depended on its last draw.
+                while (keep < n && dc->alone.window(q, keep + 1, room) == keep + 2) ++keep;
+            } else keep = dc->alone.window(q, n, room) - 1;
         } else {
             if (cum_min < 0) cum_min = dspark_cum_default();
             float cum = 1.0f;
@@ -1769,6 +1777,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         slot_dir = std::getenv("MAYA_DS4_SLOT_DIR") ? std::filesystem::path(std::getenv("MAYA_DS4_SLOT_DIR"))
                                                       : std::filesystem::path(pack) / "slots";
         std::error_code ec;
+        // The scanner removes foreign identities. Keep opt15 floor-bearing
+        // sessions apart so both switching on and rolling back preserve slots.
+        if (DS4_OPT15(YOCO_SWA)) slot_dir /= "opt15-swa-v1";
         std::filesystem::create_directories(slot_dir, ec);
         if (!std::filesystem::is_directory(slot_dir, ec)) {
             std::fprintf(stderr, "ds4 slots: %s is not writable - conversations are not set aside\n",
@@ -2319,6 +2330,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         ms > 0 ? 1000.0 * (double) (P.done + (size_t) d - from) / ms : 0.0, from);
             std::fflush(stdout);
         };
+        m.set_prompt_reused(P.from > 0);
         m.set_progress(progress);
         // (DS4_LAST_WINDOW=1: the last token in a window of its own after the checkpoint, as before - for A/B runs)
         static const bool last_window = std::getenv("DS4_LAST_WINDOW") != nullptr;
@@ -2431,6 +2443,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (took < n) break;
         }
         m.set_cancel(nullptr);
+        m.set_prompt_reused(false);
         m.set_progress(nullptr);
         if (stopped || (!ok && m.cancelled())) {
             m.set_images({});
@@ -2795,6 +2808,44 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // answers wait for a shorter piece (a piece of 8,704 paused another user's answer ~7 s), the reading prompt
         // pays a run's fixed cost more often. Read at each turn
         size_t read_piece_busy = 0;
+        // A read cannot be preempted inside the piece. Track a decaying upper
+        // cost per row by context, reuse and size (including restream overhead).
+        struct ReadBudget {
+            double cost[4][2][5] = {};
+            static int context(size_t p) { return p < 8192 ? 0 : p < 32768 ? 1 : p < 131072 ? 2 : 3; }
+            static int width(size_t q) { return q <= 512 ? 0 : q <= 1024 ? 1 : q <= 2048 ? 2 : q <= 4096 ? 3 : 4; }
+            void record(size_t p, bool reused, size_t q, double ms) {
+                if (q < 128 || ms <= 0) return;
+                double& c = cost[context(p)][reused][width(q)];
+                c = std::max(ms / q, c * 0.94);
+            }
+            double estimate(size_t p, bool reused, size_t q) const {
+                const auto& c = cost[context(p)][reused];
+                int b = width(q);
+                // Conservative bootstrap for unmeasured shapes, then measured
+                // wall time with 10% margin. Smaller sizes can cost more per row.
+                double rate = c[b];
+                if (!rate) {
+                    rate = (b < 2 ? 2.7 : 1.6) * (1.0 + 0.2 * context(p));
+                    for (int j = 0; j < 5; ++j) rate = std::max(rate, c[j]);
+                }
+                return 1.10 * q * rate;
+            }
+            size_t choose(size_t p, bool reused, size_t remaining, size_t limit, double target) const {
+                const size_t cap = std::min(limit, remaining);
+                if (estimate(p, reused, cap) <= target) return cap;
+                for (size_t q = cap / 64 * 64; q >= 128; q -= 64) {
+                    if (estimate(p, reused, q) > target) continue;
+                    const size_t pieces = (remaining + q - 1) / q;
+                    const size_t even = (remaining + pieces - 1) / pieces;
+                    if (remaining % q < 512 && even >= 128 && estimate(p, reused, even) <= target) return even;
+                    return q;
+                }
+                return std::min<size_t>(cap, 128);   // best effort at the minimum
+            }
+        } read_budget;
+        const bool time_reads = DS4_OPT15(READ_TIME) && m.prompt_chunk() > 0;
+        const double pause_ms = env_count("MAYA_DS4_OPT15_PAUSE_MS", 2500);
         const auto read_knobs = [&] {
             read_share = std::clamp(m.live_knob("MAYA_DS4_READ_SHARE", read_share_start), 0.0, (double) kReadShareMax) /
                          100.0;
@@ -3644,7 +3695,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         lens[(size_t) i] = (int) rows[(size_t) i].size();
                         sv[(size_t) i] = need[(size_t) i]->seq;
                     }
-                    if (!m.step_multi_spec(sv.data(), tp.data(), lens.data(), nn, err)) cancel_all();
+                    bool ready = m.step_multi_spec(sv.data(), tp.data(), lens.data(), nn, err);
+                    if (DS4_OPT15(PAIR_VERIFY) && nn == 2)
+                        for (int i = 0; ready && i < nn; ++i) {
+                            Act& a = *need[i];
+                            penalties(a.r);
+                            ready = m.prepare_verify_multi(i, drafts[i], a.r.temperature, a.r.top_p, a.r.top_k,
+                                                           a.r.min_p, a.r.seed, a.counter, err);
+                        }
+                    if (!ready) cancel_all();
                     else
                         for (int i = 0; i < nn; ++i) {
                             Act& a = *need[(size_t) i];
@@ -3709,9 +3768,19 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             const bool alone = read_line.empty() && !answering;
             const double tp = now_ms();
             m.set_window_ok(alone && read_bench.empty());
-            if (!a->done)
-                read_turn(*a, alone ? a->r.ids.size() : answering && read_piece_busy > 0 ? read_piece_busy : read_piece,
-                          alone);
+            if (!a->done) {
+                const size_t start = a->P.done;
+                size_t cap = alone ? a->r.ids.size() : answering && read_piece_busy > 0 ? read_piece_busy : read_piece;
+                const bool reused = a->P.from != 0;
+                if (time_reads && answering) {
+                    cap = read_budget.choose(start, reused, a->r.ids.size() - start, cap, pause_ms);
+                    if (read_prof) std::fprintf(stderr, "opt15 read context=%zu rows=%zu predicted=%.1f target=%.1f ms\n",
+                                                start, cap, read_budget.estimate(start, reused, cap), pause_ms);
+                }
+                read_turn(*a, cap, alone);
+                if (time_reads && !a->ended && a->P.done > start)
+                    read_budget.record(start, reused, a->P.done - start, now_ms() - tp);
+            }
             if (read_prof)
                 std::fprintf(stderr, "maya ds4 serve: read turn: request %lld %s, %zu of %zu read (%.1f ms this turn, "
                                      "%d reading, %zu waiting)\n",
@@ -4182,6 +4251,7 @@ int sampler_test(maya::ds4::Model& m, const std::vector<int>& ids, int n, unsign
         for (const auto& kv : seen) top = std::max(top, kv.second);
         long long first_kept = 0, no_draft = 0;
         bool drawn = false;
+        DraftCost measured(m.verify_max());
         const bool fresh_on = std::getenv("DS4_SAMPLER_FRESH") != nullptr;
         std::vector<int> fresh;   // (DS4_SAMPLER_FRESH) a plain draw a round, from a step computed afresh
         for (int i = 0; i < n; ++i) {
@@ -4196,6 +4266,23 @@ int sampler_test(maya::ds4::Model& m, const std::vector<int>& ids, int n, unsign
             std::vector<int> drafts;
             std::vector<float> conf;
             int acc = 0, next = -1;
+            // Exercise the real prefix policy including no-draft rounds. Dropping
+            // those rounds from the histogram would itself introduce selection bias.
+            if (DS4_OPT15(CAUSAL_DRAFT)) {
+                unsigned long long counter = ctr;
+                int offered = 0;
+                if (!back() || !round(m, y, m.verify_max(), true, 0.0f, c.t, c.top_p, c.top_k, c.min_p,
+                                      seed, counter, drafts, offered, acc, err, -1.0f, nullptr, &measured) ||
+                    drafts.empty()) {
+                    std::fprintf(stderr, "opt15 sampler failed %s\n", err.c_str());
+                    return 1;
+                }
+                drawn |= m.can_sample_drafts(c.t);
+                spec.push_back(drafts.front());
+                first_kept += acc > 0;
+                no_draft += !offered;
+                continue;
+            }
             if (!back() || !m.draft(y, drafts, conf, err, c.t, c.top_p, c.top_k, c.min_p, seed, ctr)) {
                 std::fprintf(stderr, "maya-ds4: --sampler-test: %s\n", err.c_str());
                 return 1;
@@ -4243,6 +4330,135 @@ int sampler_test(maya::ds4::Model& m, const std::vector<int>& ids, int n, unsign
                                                 : (std::to_string(bad) + " of " + std::to_string(cases) +
                                                    " chains MISMATCH").c_str());
     return bad == 0 ? 0 : 1;
+}
+
+// Record a sampled AB trace, then force its input tokens even after a
+// divergence. Compare the *target* row before forcing, independent of sampling.
+int check_opt15(maya::ds4::Model& m, const std::vector<int>& ids, int n, uint64_t seed,
+                float temperature, const std::string& dump) {
+    if (ids.size() < 4 || m.seq_count() != 2 || ids.size() + n > (size_t) m.max_context()) return 2;
+    const int V = m.vocab();
+    std::string err;
+    std::vector<int> prompt[2] = {ids, {ids.front()}};
+    prompt[1].insert(prompt[1].end(), ids.end() - ids.size() / 4, ids.end());
+    std::vector<int> golden[2];
+    std::vector<float> rows[2], lg;
+    std::ofstream file;
+    if (!dump.empty()) {
+        file.open(dump, std::ios::binary);
+        if (!file) return 2;
+    }
+    int diff = 0, id_diff = 0, top_diff = 0, checked = 0;
+    double max_lp = 0;
+    auto compare = [&](int pass, int u, int t, const float* p, int draw) {
+        if (draw < 0 || draw >= V) return false;
+        if (file.is_open() && !file.write((const char*) p, (size_t) V * sizeof(float))) return false;
+        if (!pass) {
+            golden[u].push_back(draw);
+            rows[u].insert(rows[u].end(), p, p + V);
+            return true;
+        }
+        ++checked;
+        const int id = golden[u][t];
+        const float* ref = rows[u].data() + (size_t) t * V;
+        maya::ds4::LogprobRow x, y;
+        maya::ds4::logprob_row_host(ref, V, nullptr, 0, 1, 0, 0, id, 5, x);
+        maya::ds4::logprob_row_host(p, V, nullptr, 0, 1, 0, 0, id, 5, y);
+        const bool changed = std::memcmp(ref, p, (size_t) V * sizeof(float)) != 0;
+        bool top = x.n != y.n;
+        auto delta = [&](float a, float b) {
+            if (a != b) max_lp = std::max(max_lp, std::isfinite(a - b) ? std::fabs(double(a) - b) : double(INFINITY));
+        };
+        delta(x.lp, y.lp);
+        for (int j = 0; j < std::min(x.n, y.n); ++j) {
+            top |= x.top[j] != y.top[j];
+            delta(x.top_lp[j], y.top_lp[j]);
+        }
+        if ((changed || id != draw || top) && !diff && !id_diff && !top_diff)
+            std::fprintf(stderr, "opt15 first difference pass=%d user=%d step=%d id=%d/%d lp=%.9g/%.9g\n",
+                         pass, u, t, id, draw, x.lp, y.lp);
+        diff += changed;
+        id_diff += id != draw;
+        top_diff += top;
+        return true;
+    };
+    // AB, A, B, reversed batch order, swapped physical slots, then B leaves early.
+    for (int pass = 0; pass < 6; ++pass) {
+        const int count = pass == 1 || pass == 2 ? 1 : 2;
+        int user[2] = {pass == 2 || pass == 3 ? 1 : 0, pass == 3 ? 0 : 1}, sv[2], tv[2];
+        for (int j = 0; j < count; ++j) {
+            const int u = user[j];
+            sv[j] = pass == 4 ? 1 - u : u;
+            m.seq_bind(sv[j]);
+            if (!feed_prompt(m, prompt[u], true, err) || !m.logits(lg) || lg.size() < (size_t) V) {
+                std::fprintf(stderr, "opt15 prompt failed %s\n", err.c_str());
+                return 1;
+            }
+            if (!compare(pass, u, 0, lg.data() + lg.size() - V,
+                         m.sample(temperature, 0.95f, 64, 0, seed + u, 0))) return 1;
+        }
+        for (int t = 1; t < n; ++t) {
+            const int active = pass == 5 && t > n / 2 ? 1 : count;
+            for (int j = 0; j < active; ++j) tv[j] = golden[user[j]][t - 1];
+            if (active == 1) m.seq_bind(sv[0]);
+            if (!(active == 1 ? m.step(tv[0], true, err) : m.step_multi(sv, tv, active, err)) ||
+                !m.logits(lg) || lg.size() != (size_t) V * active) {
+                std::fprintf(stderr, "opt15 step failed %s\n", err.c_str());
+                return 1;
+            }
+            for (int j = 0; j < active; ++j) {
+                const int u = user[j];
+                const int draw = active == 1 ? m.sample(temperature, 0.95f, 64, 0, seed + u, t)
+                    : m.sample_multi(j, temperature, 0.95f, 64, 0, seed + u, t);
+                if (!compare(pass, u, t, lg.data() + (size_t) j * V, draw)) return 1;
+            }
+        }
+    }
+    if (m.draft_block() > 0) {
+        // Unequal stochastic windows, independent penalties and bias. Force
+        // a full acceptance and an early rejection, then exercise rollback.
+        int sv[] = {0, 1}, lens[] = {3, 2}, next[2] = {};
+        const int yes = golden[0][1], no = golden[1][1];
+        std::vector<int> d[2] = {{yes, yes}, {no}};
+        int first[] = {golden[0][0], yes, yes}, second[] = {golden[1][0], no};
+        const int* inputs[] = {first, second};
+        for (int j = 0; j < 2; ++j) {
+            m.seq_bind(j);
+            if (!feed_prompt(m, prompt[j], true, err)) return 1;
+        }
+        if (!m.step_multi_spec(sv, inputs, lens, 2, err)) return 1;
+        auto settings = [&](int j) {
+            m.set_penalties(j ? 19 : 64, 1.05f, 0.1f, 0.2f);
+            m.set_logit_bias({{j ? no : yes, j ? -100.0f : 100.0f}});
+            m.set_logprobs(5);
+        };
+        if (DS4_OPT15(PAIR_VERIFY))
+            for (int j = 0; j < 2; ++j) {
+                settings(j);
+                if (!m.prepare_verify_multi(j, d[j], 0.8f, 0.95f, 32, 0, seed + j, 17 + j, err)) return 1;
+            }
+        for (int j = 0; j < 2; ++j) {
+            settings(j);
+            int acc = 0;
+            if (!m.verify_multi(j, d[j], 0.8f, 0.95f, 32, 0, seed + j, 17 + j, acc, next[j], err) ||
+                m.seq_pos(j) != (int64_t) prompt[j].size() + acc + 1 ||
+                m.logprobs().size() != (size_t) acc + 1 || m.logprobs().back().id != next[j]) {
+                std::fprintf(stderr, "opt15 verify state or logprobs failed %s\n", err.c_str());
+                return 1;
+            }
+            std::printf("opt15 verify slot=%d accepted=%d/%d next=%d lp=%.9g\n",
+                        j, acc, lens[j] - 1, next[j], m.logprobs().back().lp);
+        }
+        m.set_logprobs(-1);
+        m.set_penalties(0, 1, 0, 0);
+        m.set_logit_bias({});
+        if (!m.step_multi(sv, next, 2, err) || !m.logits(lg) || lg.size() != (size_t) 2 * V) return 1;
+        if (file.is_open() && !file.write((const char*) lg.data(), lg.size() * sizeof(float))) return 1;
+    }
+    if (file.is_open()) { file.close(); if (!file) return 1; }
+    std::printf("opt15 rows=%d different_bits=%d different_draws=%d different_top5=%d max_abs_lp=%.9g\n",
+                checked, diff, id_diff, top_diff, max_lp);
+    return diff || id_diff || top_diff ? 1 : 0;
 }
 
 int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n) {
@@ -4437,6 +4653,9 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n) {
                     std::fprintf(stderr, "multi check: %s\n", err.c_str());
                     return 1;
                 }
+                if (DS4_OPT15(PAIR_VERIFY) && k == 2)
+                    for (int j = 0; j < k; ++j)
+                        if (!m.prepare_verify_multi(j, drafts[j], 0, 1, 0, 0, 0, 0, err)) return 1;
                 for (int j = 0; j < k; ++j) {
                     int acc = 0, next = -1;
                     if (!m.verify_multi(j, drafts[(size_t) j], 0.0f, 1.0f, 0, 0.0f, 0, 0, acc, next, err)) {
@@ -4824,6 +5043,7 @@ int main(int argc, char** argv) {
     unsigned long long cli_seed = 1;
     int part_port = 0;
     bool mixed_plan = false;   // (--mixed-plan: the front's layer count for this GPU, printed; nothing loaded)
+    bool opt15_check = false;
     bool serve_mode = false, multi_check = false, parts_check = false, marks_check = false, describe = false, dspark_set = false;
     std::string prof_run, prof_out, spec_eval_path;
     int sampler_n = 0;
@@ -4946,6 +5166,7 @@ int main(int argc, char** argv) {
         else if (a == "--part-serve") part_port = (int) num("--part-serve", 1, 65535, true);  // the pool: serve as a part
         else if (a == "--mixed-plan") mixed_plan = true;   // (serve/mixed_gpus.py: how many layers this GPU takes)
         else if (a == "--parallel") o.seqs = (int) num("--parallel", 1, 8, true);   // (--serve: conversations at once)
+        else if (a == "--opt15-check") opt15_check = true;
         else if (a == "--multi-check") multi_check = true;   // (tests: --parallel's rows against each alone)
         else if (a == "--parts-check") parts_check = true;   // (tests: a prompt in parts against one call)
         else if (a == "--marks-check") marks_check = true;   // (tests: restore points kept in one read, or stopping at each)
@@ -5011,6 +5232,10 @@ int main(int argc, char** argv) {
     }
     if (parts_check && ids_s.empty()) {
         std::fprintf(stderr, "--parts-check needs --ids (a prompt of two chunks or more)\n");
+        return 2;
+    }
+    if (opt15_check && (o.seqs != 2 || ids_s.empty())) {
+        std::fprintf(stderr, "--opt15-check needs --parallel 2 --ids I,J,... or @FILE\n");
         return 2;
     }
     if (multi_check && (o.seqs < 2 || ids_s.empty())) {
@@ -5158,6 +5383,19 @@ int main(int argc, char** argv) {
             ids_s.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
         }
         return sampler_test(m, parse_ids(ids_s), sampler_n, cli_seed);
+    }
+    if (opt15_check) {
+        if (ids_s[0] == '@') {
+            std::ifstream f(ids_s.substr(1));
+            if (!f) return 2;
+            ids_s.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+        }
+        return check_opt15(m, parse_ids(ids_s), std::max(4, n), cli_seed, temp > 0 ? temp : 0.8f, dump);
+    }
+    if ((multi_check || parts_check || marks_check) && ids_s[0] == '@' && DS4_OPT15(CHECK)) {
+        std::ifstream f(ids_s.substr(1));
+        if (!f) return 2;
+        ids_s.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     }
     if (multi_check) return check_multi(m, parse_ids(ids_s), std::max(2, n));
     if (parts_check) return check_parts(m, parse_ids(ids_s), std::max(2, n));

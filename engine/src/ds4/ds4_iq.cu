@@ -3,6 +3,7 @@
 #if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
 #include <maya/kernels/rdna_wmma.hpp>
 #endif
+#include "ds4_opt15.hpp"
 #include "ds4_iq.cuh"
 #include "ds4_iq1_codes.hpp"
 #include "ds4_iq_dn_pair.hpp"
@@ -64,6 +65,11 @@ namespace maya::ds4::gguf::iq {
 namespace {
 
 constexpr int kWarps = 8, kThreads = kWarps * 32;
+thread_local const GroupPlan* groups15 = nullptr;
+struct TileIds { uint32_t v[768]; };
+__global__ void store_ids15(TileIds ids, int n, uint32_t* dst) {
+    for (int j = threadIdx.x; j < n; j += blockDim.x) dst[j] = ids.v[j];
+}
 
 // ---------------------------------------------------------------- the types
 template <int T>
@@ -1272,9 +1278,10 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
     __shared__ int src[BR];
     Tiles* TB = reinterpret_cast<Tiles*>(smem);
-    const int e = blockIdx.z;
+    const uint32_t tile = a.n_tiles > 0 ? a.tiles[blockIdx.z] : (blockIdx.z << 16) | blockIdx.x;
+    const int e = tile >> 16;
     const int lo = a.bounds[e] - a.row0, hi = a.bounds[e + 1] - a.row0;
-    const int r0 = lo + blockIdx.x * BR;
+    const int r0 = lo + (tile & 65535) * BR;
     if (r0 >= hi || hi - lo <= a.skip_le) return;   // (uniform; skip_le: the light kernels' experts)
     if (a.skip_ge > 0 && hi - lo >= a.skip_ge) return;   // (the caller's FP16 GEMMs')
     load_tab<T>(tab);
@@ -1328,6 +1335,8 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
         }
     };
     auto mma = [&](Tiles& Tl) {
+        // Warp-uniform. All warps still stage both weight tiles and reach every CTA barrier.
+        if (a.n_tiles > 0 && wm_ * 16 >= nr) return;
 #pragma unroll
         for (int kk = 0; kk < 32; kk += 16) {
             wm::fragment<wm::matrix_a, 16, 16, 16, wh, wm::row_major> fa[RM];
@@ -1837,7 +1846,8 @@ __global__ void __launch_bounds__(kThreads) light_kernel(const SetArgs a, const 
     const int items = PS ? a.n_exp * nbx : 1;
     bool loaded = false;
     for (int it = PS ? (int) blockIdx.x : 0; it < items; it += PS ? (int) gridDim.x : 1) {
-        const int e = PS ? it / nbx : (int) blockIdx.y, bx = PS ? it % nbx : (int) blockIdx.x;
+        const int e = PS ? it / nbx : a.n_tiles > 0 ? (int) a.tiles[blockIdx.y] : (int) blockIdx.y;
+        const int bx = PS ? it % nbx : (int) blockIdx.x;
         const int lo = a.bounds[e] - a.row0, ne = a.bounds[e + 1] - a.bounds[e];
         if (ne <= 0 || ne > NE) continue;   // (uniform: the tiles take an expert of more rows)
         if (!loaded) {   // (the codebook once a block: the only barrier, at the first live item - every warp is there)
@@ -2252,9 +2262,16 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
         // 8065S, Maya-XS's IQ1_S sets: prompts 2K / 8K / 32K +10 / +11 / +10 %, the same tokens), 1 elsewhere (not
         // measured); DS4_IQ_TC_RM=N (1, 2, 4) sets it
         const int rm = tc_rows_mult();
+        if (groups15 && a.skip_le == 16) {
+            b.tiles = groups15->list + groups15->ends[2];
+            b.n_tiles = groups15->ends[3] - groups15->ends[2];
+            if (!b.n_tiles) return;
+            grid.x = 1;
+            grid.z = b.n_tiles;
+        }
         if (rm > 1 && a.max_rows > BM) {
             dim3 g2 = grid;
-            g2.x = (unsigned) ((a.max_rows + BM * rm - 1) / (BM * rm));
+            if (!b.n_tiles) g2.x = (unsigned) ((a.max_rows + BM * rm - 1) / (BM * rm));
             if (rm == 4) pdl_launch(set_tc_kernel<T, GU, EPI, 4>, g2, kThreads, 0, s, b);
             else pdl_launch(set_tc_kernel<T, GU, EPI, 2>, g2, kThreads, 0, s, b);
             return;
@@ -2306,6 +2323,20 @@ bool light_on() {   // MAYA_DS4_NO_LIGHT=1: every set through the GEMM tiles
 }
 template <int T, bool GU, int EPI = 0>
 void launch_light(const SetArgs& a, const LightBuf& b, cudaStream_t s) {
+    if (groups15) {
+        const unsigned x = ((GU ? a.n_ff : a.n_embd) + kWarps - 1) / kWarps;
+        for (int j = 0, p = 0; j < 3; p = groups15->ends[j++]) {
+            SetArgs t = a;
+            t.tiles = groups15->list + p;
+            t.n_tiles = groups15->ends[j] - p;
+            if (!t.n_tiles) continue;
+            const dim3 g(x, t.n_tiles);
+            if (!j) pdl_launch(light_kernel<T, 4, GU, EPI>, g, kThreads, 0, s, t, b.q, b.d);
+            else if (j == 1) pdl_launch(light_kernel<T, 8, GU, EPI>, g, kThreads, 0, s, t, b.q, b.d);
+            else pdl_launch(light_kernel<T, 16, GU, EPI>, g, kThreads, 0, s, t, b.q, b.d);
+        }
+        return;
+    }
     const dim3 grid((unsigned) (((GU ? a.n_ff : a.n_embd) + kWarps - 1) / kWarps), (unsigned) a.n_exp);
 #if DS4_IQ_PERSIST_BUILD
     if constexpr (kPersist<T, EPI>)
@@ -2723,6 +2754,31 @@ bool down(const Args& a, int groups, int ne_max, cudaStream_t s) {
 #undef DN_
     return true;
 }
+
+GroupPlan::GroupPlan(const int* bounds, int n, int max_rows, int skip_ge, void* scratch, cudaStream_t stream) {
+    if (!bounds || !scratch || n > kLightMaxExp || max_rows <= 4 || (skip_ge && skip_ge <= 16) || !light_on()) return;
+    const int step = BM * (max_rows > BM ? tc_rows_mult() : 1);
+    TileIds ids{};
+    int count = 0;
+    for (int j = 0; j < 4; ++j) {
+        for (int e = 0; e < n; ++e) {
+            const int r = bounds[e + 1] - bounds[e];
+            if (r <= 0 || (skip_ge && r >= skip_ge) || (r <= 4 ? 0 : r <= 8 ? 1 : r <= 16 ? 2 : 3) != j) continue;
+            for (int t = 0; t * step < r; ++t) {
+                if (count == 768) return;   // unusual large set, use the rectangular grid
+                ids.v[count++] = j == 3 ? (e << 16) | t : e;
+            }
+        }
+        ends[j] = count;
+    }
+    if (!count) return;
+    // Kernel argument copied at launch, no pageable upload or host buffer lifetime hazard.
+    store_ids15<<<1, 256, 0, stream>>>(ids, count, (uint32_t*) scratch);
+    list = (uint32_t*) scratch;
+    groups15 = this;
+}
+void GroupPlan::finish() { if (list) groups15 = nullptr; }
+GroupPlan::~GroupPlan() { finish(); }
 
 bool light_gate_up(const SetArgs& a, cudaStream_t s) {   // (both roles' blocks whole, as for the down)
     if (a.n_exp > kLightMaxExp || !light_on() || !k_whole(a.n_embd, a.n_ff, a.tg, a.tu, a.td)) return false;
