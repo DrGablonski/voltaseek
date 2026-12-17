@@ -589,9 +589,74 @@ void iq_wide_passes(const uint8_t* w, size_t rb, int n, const void* const* act, 
     if (nt) ShortRows(w, rb, n, act, nt, out, r0, r1);
 }
 
+// DS4_Q4X_FAST=1 / MAYA_DS4_Q4X_FAST=1 (off by default): AVX2 decode rows (1-4 tokens) for the recode cache's two
+// 4-bit forms, q4x and q4x16 (q4_fast_rows below) - the same integer sums and the same F32 steps in the same order,
+// bit for bit.  The normal bit checks and CPU selection still apply; AVX-512 CPUs keep their rows unless DS4_IQ_AVX2.
+bool q4x_fast() {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_DS4_Q4X_FAST");
+        if (!v) v = std::getenv("DS4_Q4X_FAST");
+        if (!v || !std::atoi(v) || !isa().f16c) return false;
+        const char* avx2 = std::getenv("DS4_IQ_AVX2");
+        return !isa().x512 || (avx2 && std::atoi(avx2));
+    }();
+    return on;
+}
+
+// q4x / q4x16: prefetch the next row's separate scale stream, and the codes five blocks ahead. As in the
+// short q4x16 rows, sign the weight by q8 (even |-128| x 43 twice fits int16). Unroll the four pairs so
+// independent shuffles and products can overlap. Keep ggml's eight lanes, one FMA per block and one hsum.
+template <int NT, int NS>
+IQ_AVX2 void q4_fast_rows(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out,
+                          int r0, int r1) {
+    const __m256i tbl = _mm256_broadcastsi128_si256(_mm_setr_epi8(8, 25, 43, -8, -25, -43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+    const __m256i mask = _mm256_set1_epi8(15);
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = w + (size_t) r * rb;
+        const uint8_t* dd = row + nb * (128 + NS);
+        __m256 acc[NT] = {};
+        if (r + 1 < r1)
+            for (size_t k = nb * 128; k < rb; k += 64) _mm_prefetch((const char*) row + rb + k, _MM_HINT_T0);
+        for (int i = 0; i < nb; ++i) {
+            if (r + 1 < r1 && nb >= 5) {   // (both lines within these two rows, even at the last block)
+                const char* ahead = (const char*) row + 128 * (i + 5);
+                _mm_prefetch(ahead, _MM_HINT_T0);
+                _mm_prefetch(ahead + 64, _MM_HINT_T0);
+            }
+            const int8_t* sc = (const int8_t*) (row + nb * 128 + i * NS);
+            __m256i sum[NT] = {};
+#if defined(__GNUC__)
+#pragma GCC unroll 4
+#endif
+            for (int p = 0; p < 4; ++p) {
+                const __m256i x = _mm256_loadu_si256((const __m256i*) (row + i * 128 + p * 32));
+                for (int h = 0; h < 2; ++h) {
+                    const int j = p * 2 + h;
+                    const __m256i code = _mm256_and_si256(h ? _mm256_srli_epi16(x, 4) : x, mask);
+                    const __m256i v = _mm256_shuffle_epi8(tbl, code);
+                    const __m256i c = NS == 8 ? _mm256_set1_epi16(sc[j]) : sc16pack(sc + 2 * j);
+                    for (int t = 0; t < NT; ++t) {
+                        const __m256i q = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + j * 32));
+                        const __m256i d = _mm256_maddubs_epi16(_mm256_abs_epi8(q), _mm256_sign_epi8(v, q));
+                        sum[t] = _mm256_add_epi32(sum[t], _mm256_madd_epi16(d, c));
+                    }
+                }
+            }
+            uint16_t dh;
+            std::memcpy(&dh, dd + 2 * i, 2);
+            const float dx = h2f(dh);
+            for (int t = 0; t < NT; ++t)
+                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(sum[t]), acc[t]);
+        }
+        for (int t = 0; t < NT; ++t) out[t][r - r0] = 0.125f * hsum_ggml(acc[t]);
+    }
+}
+
 template <int NT>
 IQ_AVX2 void q4x_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0,
                            int r1) {
+    if constexpr (NT <= 4)
+        if (q4x_fast()) return q4_fast_rows<NT, 8>(w, rb, nb, y, out, r0, r1);
     if constexpr (NT > 6) return q4_wide_rows<NT, 8>(w, rb, nb, y, out, r0, r1);
     const __m256i k80 = _mm256_set1_epi8((char) 0x80), k0f = _mm256_set1_epi8(0x0F);
     const __m256i tbl = _mm256_setr_epi8(8, 25, 43, -8, -25, -43, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,   //
@@ -750,6 +815,8 @@ bool q4x16_grid_ok(int type) {   // (every grid byte of the type one of 8, 25, 4
 template <int NT>
 IQ_AVX2 void q4x16_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0,
                              int r1) {
+    if constexpr (NT <= 4)
+        if (q4x_fast()) return q4_fast_rows<NT, 16>(w, rb, nb, y, out, r0, r1);
     // With few tokens, move the activation sign onto the weight instead of
     // correcting a +128 bias. abs(-128) is 128 as an unsigned byte and the
     // signed weights are at most 43, so even the largest pair fits in int16.
