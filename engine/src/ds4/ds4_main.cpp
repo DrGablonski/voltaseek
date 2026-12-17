@@ -27,6 +27,7 @@
 // `LP <id> <logprob> <id>:<logprob> ...` line after each T line: the token's log-probability and its row's k most likely
 // (ds4_logprobs.hpp; INFO logprobs=20 says the engine has them).
 #include "ds4_evt.hpp"
+#include "ds4_lane_bench.hpp"
 #include "ds4_logprobs.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_gguf.cuh"       // (--pack-info: the types the kernels take, asked of them)
@@ -150,6 +151,7 @@ void usage() {
                  "run's counts alone to OUT\n"
                  "maya-ds4 --pack ... --spec-eval FILE [--n N]   the drafter's acceptance over prompts, every draft "
                  "verified (DS4_ROUND_LOG=<file>: a line a round)\n"
+                 "maya-ds4 --pack ... --lane-pipe-check --ids I,J,...   TP2 verify logits and rollback\n"
                  "maya-ds4 --pack ... --sampler-test N --ids I,J,...   speculative sampling against the model's own "
                  "draws\n");
 }
@@ -4245,7 +4247,8 @@ int sampler_test(maya::ds4::Model& m, const std::vector<int>& ids, int n, unsign
     return bad == 0 ? 0 : 1;
 }
 
-int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n) {
+int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n, int bench_rows = -1) {
+    const auto prior_pairs = m.stats().lane_pipe_pairs;
     const int N = m.seq_count(), V = m.vocab();
     std::string err;
     std::vector<std::vector<int>> prompts((size_t) N);
@@ -4328,6 +4331,21 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n) {
         std::printf("multi check: conversation %d (%zu prompt tokens): %d tokens %s", i, prompts[(size_t) i].size(), n,
                     same ? "the same alone and together\n" : "");
         if (!same) std::printf("differ from token %zu on\n", d);
+    }
+    if (bench_rows >= 0) {
+        for (const auto& seq : alone) {
+            std::printf("IDS");
+            for (int id : seq) std::printf(" %d", id);
+            std::puts("");
+        }
+    }
+    const char* pipe_mode = ds4_env("DS4_LANE_PIPE");
+    const bool expect_pairs = bench_rows < 0 ? pipe_mode && std::strcmp(pipe_mode, "1") == 0 : bench_rows == 2;
+    const auto pairs = m.stats().lane_pipe_pairs - prior_pairs;
+    if (expect_pairs && pairs != n - 1) {
+        std::fprintf(stderr, "multi check: expected %d pipelined pair windows, saw %lld\n",
+                     n - 1, (long long) pairs);
+        return 1;
     }
     const double steps = (double) (n - 1);
     std::printf("multi check: %d conversations x %d tokens: logits bit for bit in %lld of %lld rows (max |d| %.3g); "
@@ -4473,6 +4491,66 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n) {
                     ms_spec > 0 ? ms_spec_alone / ms_spec : 0.0);
     }
     return tokens_same && spec_same && same_rows == rows ? 0 : 1;
+}
+
+// Standalone test protocol. Only change the window planner between completed
+// commands. Prompts start from scratch while weights and recoded experts stay hot.
+int lane_bench(maya::ds4::Model& m) {
+    std::printf("READY slots=%d context=%lld drafter=%d\n", m.seq_count(), (long long) m.max_context(), m.draft_block());
+    std::fflush(stdout);
+    std::string line, err;
+    while (std::getline(std::cin, line) && line != "QUIT") {
+        ds4_lane_bench::Request r;
+        if (!ds4_lane_bench::parse(line, m.seq_count(), m.vocab(), m.max_context(), r) ||
+            (r.confidence >= 0 && m.draft_block() <= 0)) {
+            std::puts("ERROR expected SOLO|PAIR min_rows tokens confidence id,id,... (PAIR needs two slots and confidence 0)");
+            std::fflush(stdout);
+            continue;
+        }
+        m.lane_bench_mode(r.min_rows);
+        const auto before = m.stats();
+        if (r.pair) {
+            if (check_multi(m, r.ids, r.tokens, r.min_rows)) return 1;
+        } else {
+            if (m.seq_count() > 1) m.seq_bind(0);
+            const double start = now_ms();
+            if (!feed_prompt(m, r.ids, false, err)) {
+                std::fprintf(stderr, "lane bench prefill: %s\n", err.c_str());
+                return 1;
+            }
+            unsigned long long counter = 0;
+            std::vector<int> output{m.sample(0, 1, 1, 0, 0, counter++)}, block;
+            int rounds = 0, offered = 0, accepted = 0;
+            const double first = now_ms();
+            while ((int) output.size() < r.tokens && output.back() != 1) {
+                int off = 0, acc = 0;
+                if (!round(m, output.back(), r.tokens - (int) output.size(), r.confidence >= 0,
+                           r.confidence, 0, 1, 1, 0, 0, counter, block, off, acc, err, 0, nullptr) || block.empty()) {
+                    std::fprintf(stderr, "lane bench decode: %s\n", err.c_str());
+                    return 1;
+                }
+                ++rounds;
+                offered += off;
+                accepted += acc;
+                for (int id : block) {
+                    output.push_back(id);
+                    if (id == 1) break;
+                }
+            }
+            const double ms = now_ms() - first;
+            std::printf("SOLO prompt=%zu generated=%zu ttft_ms=%.3f decode_ms=%.3f tps=%.3f rounds=%d offered=%d accepted=%d\n",
+                        r.ids.size(), output.size(), first - start, ms, ms > 0 ? 1000.0 * (output.size() - 1) / ms : 0,
+                        rounds, offered, accepted);
+            std::printf("IDS");
+            for (int id : output) std::printf(" %d", id);
+            std::puts("");
+        }
+        std::printf("DONE min_rows=%d solo_splits=%lld pair_splits=%lld\n", r.min_rows,
+                    (long long) (m.stats().lane_pipe_solo - before.lane_pipe_solo),
+                    (long long) (m.stats().lane_pipe_pairs - before.lane_pipe_pairs));
+        std::fflush(stdout);
+    }
+    return 0;
 }
 
 // --parts-check (tests): the --ids prompt read as the server reads it - in one call (feed_mark: the last row's logits,
@@ -4817,6 +4895,7 @@ int main(int argc, char** argv) {
     maya::ds4::Options o;
     std::string ids_s, dump, eos = "1", ppl;
     int n = 0, window = 16, suffix_draft = 3;
+    bool lane_pipe_check = false, bench_mode = false;
     int graphs_check = 0;   // (--graphs-check N: the same-state graphs check - decode N eager, restore, N replayed)
     bool spec = true;
     bool dspark_on_asked = false;   // (--dspark on given: a pack without drafter blocks is then told)
@@ -4927,6 +5006,8 @@ int main(int argc, char** argv) {
         else if (a == "--n") n = std::atoi(val("--n").c_str());
         else if (a == "--window") window = std::max(1, std::atoi(val("--window").c_str()));   // (> 16: the chunked prompt path)
         else if (a == "--dump-logits") dump = val("--dump-logits");
+        else if (a == "--lane-bench") bench_mode = true;
+        else if (a == "--lane-pipe-check") lane_pipe_check = true;
         else if (a == "--graphs-check") graphs_check = std::max(1, std::atoi(val("--graphs-check").c_str()));
         else if (a == "--ppl") ppl = val("--ppl");
         else if (a == "--ablate") o.ablate = val("--ablate");
@@ -4998,6 +5079,20 @@ int main(int argc, char** argv) {
         }
     }
     if (o.verbose) std::fprintf(stderr, "ds4: build %s (Maya %s)\n", MAYA_BUILD_ID, MAYA_RELEASE);
+    if (bench_mode || lane_pipe_check) {
+        const bool bad_args = bench_mode ? lane_pipe_check || !ids_s.empty() || o.seqs > 2
+                                         : ids_s.empty() || o.seqs != 1;
+        if (describe || bad_args || serve_mode || multi_check || graphs_check || marks_check || parts_check ||
+            sampler_n || !prof_run.empty() || !spec_eval_path.empty() || !ppl.empty() || !images.empty() ||
+            !dump.empty() || !prof_out.empty() || o.tp != 2 || !enc_rgb.empty() ||
+            part_port > 0 || !o.remote_part.empty() || mixed_plan) {
+            std::fprintf(stderr, "%s needs a standalone TP2 text run\n",
+                         bench_mode ? "--lane-bench (one or two slots, no --ids)" : "--lane-pipe-check (with --ids)");
+            return 2;
+        }
+        o.expert_cache = false;
+        o.profile_readonly = true;
+    }
     if (describe) {   // the pack's description alone, before anything that would touch a GPU
         if (o.pack.empty()) {
             usage();
@@ -5037,7 +5132,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "maya-ds4: --remote-part runs one conversation: --parallel %d is not covered\n", o.seqs);
         return 2;
     }
-    if (o.pack.empty() || (!serve_mode && part_port == 0 && ids_s.empty() && enc_rgb.empty() && ppl.empty() && prof_run.empty() &&
+    if (o.pack.empty() || (!bench_mode && !serve_mode && part_port == 0 && ids_s.empty() && enc_rgb.empty() && ppl.empty() && prof_run.empty() &&
                            spec_eval_path.empty())) {
         usage();
         return 2;
@@ -5067,7 +5162,7 @@ int main(int argc, char** argv) {
                      prof_run.c_str(), o.profile_out.c_str(), o.profile.empty() ? "(none)" : o.profile.c_str(),
                      skip_set ? "" : "; every layer on every token (the prompt skip off)");
     }
-    if (!spec_eval_path.empty() || sampler_n > 0) {   // (the drafter's tools: it loaded, no prompt lookup)
+    if (bench_mode || !spec_eval_path.empty() || sampler_n > 0) {   // (the drafter's tools: it loaded, no prompt lookup)
         if (!dspark_set) o.dspark = true;
         suffix_draft = 0;
     }
@@ -5104,7 +5199,7 @@ int main(int argc, char** argv) {
 #endif
     maya::ds4::Model m;
     std::string err;
-    o.lookup = suffix_draft > 0;   // (its verify windows' buffers, with no drafter too)
+    o.lookup = suffix_draft > 0 || lane_pipe_check;   // (its verify windows' buffers, with no drafter too)
     if (!m.load(o, err)) {
         std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
         return 1;
@@ -5150,6 +5245,7 @@ int main(int argc, char** argv) {
         g_vram_gpus = o.gpus;
         return serve(m, eos, spec, o.dspark_conf, o.pack, lk.get(), dc.get());
     }
+    if (bench_mode) return lane_bench(m);
     if (!prof_run.empty()) return profile_run(m, prof_run, o.profile_out);
     if (!spec_eval_path.empty()) return spec_eval(m, spec_eval_path, n > 0 ? n : 256, temp, cli_seed);
     if (sampler_n > 0) {
@@ -5319,6 +5415,11 @@ int main(int argc, char** argv) {
     const long long io0 = io_read_bytes();
     std::fprintf(stderr, "prompt's host time: layers %.0f ms, head wait %.0f, Engram waits %.0f, CPU lane %.0f\n",
                  s0.layer_ms - sp.layer_ms, s0.head_ms - sp.head_ms, s0.engram_ms - sp.engram_ms, s0.cpu_ms - sp.cpu_ms);
+    if (lane_pipe_check) {
+        if (m.lane_pipe_check(err)) return 0;
+        std::fprintf(stderr, "maya-ds4: lane pipe check failed: %s\n", err.c_str());
+        return 1;
+    }
     if (graphs_check > 0) {
         // (--graphs-check N, the same-state graphs check: this base's prompt path is not deterministic across runs
         // - measured, eager against eager, the FP16 GEMM experts of a multi-row prompt - so a replay is proven
