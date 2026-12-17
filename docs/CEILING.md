@@ -20,12 +20,12 @@ Back-of-the-envelope limits for single-user decode, from live engine counters an
 |---|---|---|
 | GPU memory | per GPU ~4.4 GB dense weights + ~3 GB expert halves at 1,078 GB/s (HBM at 1053 MHz) | ~7 ms |
 | CPU memory | ~100 distinct RAM experts × 8.6 MB = 0.86 GB, 0.43 GB per socket from local RAM at ~55 GB/s (68 theoretical) | ~8 ms (6.3 theoretical) |
-| CPU compute | 118 calls × three 5,120 × 2,304 matrices ≈ 4.2 GMAC, int8 on 28 AVX2 cores | ~2 ms, not the bottleneck |
+| CPU compute | IQ1_S unpack + dot runs at ~15–18 GB/s of weights per socket on AVX2 (measured offline, #4): 0.43 GB per socket ≈ **~25 ms** | **this is the bottleneck today** |
 | CPU↔GPU transfers | ~90 KB each way per layer, 40 layers, PCIe latency ~10–30 µs | ~2 ms |
 | All-reduces | 80 per step, ~90 KB each, latency-bound | ~1–2 ms |
 | Drafter, sampling, host | | ~2–3 ms |
 
-Today the CPU lane reaches ~19 % of the Xeons' FP32 peak and ~36 % of their memory bandwidth. **It is far from a hardware limit.**
+Today the CPU lane is **bound by IQ unpacking, not by memory**: IQ1_S decodes at ~15–18 GB/s per socket while DDR4 delivers ~55. That matches the ~21–25 ms of lane time per step. The headroom (~3×) needs cheaper-to-decode representations (e.g. `iq1x` ~30 GB/s, `q4x` ~42–50 GB/s) or faster IQ kernels, and recoding costs RAM, which is nearly full.
 
 ## Why the physical limit is out of reach
 
@@ -40,7 +40,7 @@ Pure physics gives max(GPU ~7, CPU ~7) + transfers ~3 + rest ~2 ≈ **14 ms per 
 | Stage | Step time | tok/s |
 |---|---|---|
 | Today | ~62 ms | ~43 |
-| CPU lane at ~12 ms (kernels near bandwidth, NUMA-local) | ~50 ms | ~54 |
+| CPU lane at ~12 ms (cheaper-to-decode formats / faster IQ kernels, NUMA-local) | ~50 ms | ~54 |
 | + CPU work hidden behind GPU work; each socket feeds "its" GPU | ~33–35 ms | ~78–82 |
 | + GPU overhead ~28 → ~18 ms (fusions, fewer syncs) | ~25 ms | ~105 |
 | Physics (unreachable) | ~14 ms | ~190 |
