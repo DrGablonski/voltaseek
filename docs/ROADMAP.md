@@ -8,10 +8,10 @@ Principle: **every idea gets implemented and measured, even if it promises 1–5
 
 | Metric | Today | Target | Measured with |
 |---|---|---|---|
-| Decode, one user | 42–45 tok/s | **≥ 80**, ceiling ~110 ([CEILING.md](CEILING.md)) | engine tok/s, per-step anatomy |
+| Decode, one user | 42–45 tok/s | **75–90**, stretch 100 ([CEILING.md](CEILING.md)) | engine tok/s, per-step anatomy |
 | Decode, two users | ~55 total (~27 each) | **≥ 45 each** | multi-agent load generator, 2 clients |
-| Prefill, agent turn on cache hit (~2.6K new) | ~720 tok/s | **≥ 1,200 tok/s** | agent bench |
-| TTFT, agent turn (warm) | 3.5 s median | **< 2 s** | agent bench |
+| Prefill, agent turn on cache hit (~2.6K new) | ~720 tok/s | **≥ 1,000 tok/s** lossless, stretch 1,200 | agent bench |
+| TTFT, agent turn (warm) | 3.5 s median | **≤ 2.5 s**, stretch 2 s | agent bench |
 | TTFT, short turn (≤ 200 new tokens) | 0.8–1.5 s | **< 0.5 s** | small-turn bench |
 | Fixed overhead per turn (server + engine) | ~1.6 s | **< 0.4 s** | TTFT at zero new tokens |
 | Long read (~180K) | ~1,000 tok/s | **≥ 1,500 tok/s** | engine read time |

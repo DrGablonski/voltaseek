@@ -41,11 +41,12 @@ Pure physics gives max(GPU ~7, CPU ~7) + transfers ~3 + rest ~2 ≈ **14 ms per 
 |---|---|---|
 | Today | ~62 ms | ~43 |
 | CPU lane at ~12 ms (cheaper-to-decode formats / faster IQ kernels, NUMA-local) | ~50 ms | ~54 |
-| + CPU work hidden behind GPU work; each socket feeds "its" GPU | ~33–35 ms | ~78–82 |
-| + GPU overhead ~28 → ~18 ms (fusions, fewer syncs) | ~25 ms | ~105 |
+| + partial overlap inside each layer (the next layer needs the MoE result, so only the GPU's own expert work can hide the CPU) | ~44 ms | ~61 |
+| + GPU overhead ~28 → ~20 ms (fusions, fewer syncs) | ~36 ms | ~75 |
+| + better drafting (3.3 instead of 2.7 tokens per step) | ~36 ms | ~90 |
 | Physics (unreachable) | ~14 ms | ~190 |
 
-Better drafting multiplies every row: 3.3 instead of 2.7 tokens per step is +22 %. **Realistic target: 80–110 tok/s for one user.**
+**Target: 75–90 tok/s for one user, 100 as a stretch.** It needs all three levers at once: a ~2× cheaper CPU lane (faster IQ kernels plus cheaper-to-decode formats for hot experts, within the RAM budget), less GPU overhead, and more tokens per step.
 
 ## Two users
 
