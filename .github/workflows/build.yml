@@ -58,6 +58,8 @@ jobs:
         run: cmake --build build --target ds4_cpu_tests -j 4
       - name: Test CPU lane
         run: ctest --test-dir build --output-on-failure --no-tests=error -R ds4_
+      - name: Check IQ1_M rounding without the VNNI override
+        run: DS4_FAST_IQ1M=0 ctest --test-dir build --output-on-failure --no-tests=error -R '^ds4_iq512_rows$'
       - name: Test IQ rows on AVX2
         # The native kernels and DS4's own rows have separate dispatch. Leave the forced AVX-512 case above.
         env:

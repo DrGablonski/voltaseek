@@ -1764,6 +1764,29 @@ void put_scale(ggml_type t, uint8_t* blk, ggml_fp16_t d) {
     }
 }
 
+#if defined(IQ_X86)
+// IQ1_M's final delta is a power of two: ordinary sums cannot tell a fused step from a rounded multiply then add.
+// Grid 2 starts with 0, 0, -1. In units of the smallest F32 subnormal the grid sum is 1 and the delta sum 4,
+// so 1 + 4 / 8 rounds to 2 fused and 1 unfused. Check both AVX-512 implementations against this build of ggml.
+template <class Fn>
+bool iq1m_rounding_check(Fn&& rows) {
+    uint8_t w[sizeof(block_iq1_m)]{};
+    w[0] = 2;
+    put_scale(GGML_TYPE_IQ1_M, w, ggml_fp32_to_fp16(0x1p-24f));
+    block_q8_K a{};
+    a.d = 0x1p-125f;
+    a.qs[0] = 5;
+    a.qs[2] = -1;
+    a.bsums[0] = 4;
+    const void* act = &a;
+    float got = 0, ref = 0;
+    float* out = &got;
+    rows(w, sizeof w, QK_K, &act, 1, &out, 0, 1);
+    ggml_get_type_traits_cpu(GGML_TYPE_IQ1_M)->vec_dot(QK_K, &ref, 0, w, 0, &a, 0, 1);
+    return std::memcmp(&got, &ref, sizeof got) == 0;
+}
+#endif
+
 // our rows against ggml-cpu's dot, bit for bit: random blocks of the type (its F16 scale a small normal value), Q8_K
 // activations from ggml's quantizer, up to 16 tokens, 13 rows of 8 blocks
 bool own_check(int type) {
@@ -2249,7 +2272,7 @@ bool own(int type) {
             if (k == 6) {   // (IQ1_M: the last step's form that gives ggml-cpu's bits, gcc's FMA first)
                 for (bool fused : {true, false}) {
                     g_iq1m_fma = fused;
-                    if ((good = own_check(type))) break;
+                    if ((good = own_check(type) && iq1m_rounding_check(x512_rows<29>))) break;
                 }
             } else {
                 if (k == 0) g_x512_18 = true;
@@ -2597,6 +2620,7 @@ static bool iq1v_forced_by_env(const char* name) {
 template <class Fn>
 static bool iq1v_check_exact(int type, Fn&& fn, int nt = 3) {
     ggml_cpu_init();
+    if (type == GGML_TYPE_IQ1_M && !iq1m_rounding_check(fn)) return false;
     constexpr int n = 2048, rows = 12;
     const size_t rb = ggml_row_size((ggml_type) type, n), ab = ggml_row_size(GGML_TYPE_Q8_K, n);
     std::vector<uint8_t> w((size_t) rows * rb), a((size_t) nt * ab);
