@@ -31,26 +31,30 @@ Today the CPU lane is **bound by IQ unpacking, not by memory**: IQ1_S decodes at
 
 Pure physics gives max(GPU ~7, CPU ~7) + transfers ~3 + rest ~2 ≈ **14 ms per step, ~190 tok/s**. It is not reachable:
 1. **No kernel hits 100 % bandwidth.** At ~4 rows per step V100 kernels are latency-bound (50–70 % of HBM in practice), DDR4 gives 75–85 % in practice, and IQ unpacking plus per-layer thread barriers cost more.
-2. **The 40 layers are strictly sequential.** Each layer runs routing → CPU input → CPU compute → result back → all-reduce. Overlap is only possible inside a layer.
+2. **The 40 layers are strictly sequential.** Each layer runs routing → CPU input → CPU compute → result back → all-reduce. Within one stream of tokens, the GPU and the CPU lane can only overlap inside a layer, and there the GPU has little of its own expert work to hide the lane behind (see below). Splitting a step into two halves (pipelining) is the way around this, at the cost of a much more complex decode loop.
 3. **Fixed latency:** more than 160 synchronisation points per step cost ~3–5 ms regardless of size.
 4. **Serial parts:** drafter → verify → sampling depend on each other.
+
+## What already overlaps
+
+The engine already overlaps inside a layer: the GPU publishes the layer's routing, the CPU lane starts, and meanwhile the GPU computes gate/up of its own VRAM experts. It waits for the CPU only right before the expert sum (`src/ds4/ds4_model.cu`, decode path and PCIe lane). Moving the GPU experts' down projection before the wait as well was measured upstream as "no faster". The GPUs still wait ~27 ms per step because the lane needs ~0.55 ms per layer and the GPU's own expert work in that layer is a small fraction of that. An earlier version of this page counted "overlap inside each layer" as a separate step worth ~+6 tok/s. That was wrong: it is already in the engine.
 
 ## The steps up (at 2.7 tokens per step)
 
 | Stage | Step time | tok/s |
 |---|---|---|
-| Today | ~62 ms | ~43 |
-| CPU lane at ~12 ms (cheaper-to-decode formats / faster IQ kernels, NUMA-local) | ~50 ms | ~54 |
-| + partial overlap inside each layer (the next layer needs the MoE result, so only the GPU's own expert work can hide the CPU) | ~44 ms | ~61 |
-| + GPU overhead ~28 → ~20 ms (fusions, fewer syncs) | ~36 ms | ~75 |
-| + better drafting (3.3 instead of 2.7 tokens per step) | ~36 ms | ~90 |
+| Today: GPU ~28 + waiting for the lane ~27 + drafter ~4.5 + rest ~2.5 | ~62 ms | ~43 |
+| Shorter CPU lane, ~23 → ~12 ms (faster IQ1 kernels incl. a LUT kernel, faster IQ2 down, NUMA-local workers); the wait shrinks one to one | ~51 ms | ~53 |
+| Pipelining: two halves per step, the CPU computes one half's experts while the GPU runs the other half; step ≈ GPU ~28 + bubbles ~4 + drafter + rest | ~39 ms | ~69 |
+| + GPU work per step ~28 → ~20 ms (fusions, fewer syncs) | ~31 ms | ~87 |
+| + better drafting (3.3 instead of 2.7 tokens per step) | ~31 ms | ~100+ |
 | Physics (unreachable) | ~14 ms | ~190 |
 
-**Target: 75–90 tok/s for one user, 100 as a stretch.** It needs all three levers at once: a ~2× cheaper CPU lane (faster IQ kernels plus cheaper-to-decode formats for hot experts, within the RAM budget), less GPU overhead, and more tokens per step.
+**Target: 75–90 tok/s for one user, 100 as a stretch.** Beyond ~53 tok/s everything hinges on pipelining, which is unproven here: if the two halves of a step share many experts, the CPU unpacks those twice, and unpacking is the bottleneck. That sharing has to be measured before building it.
 
 ## Two users
 
-A second conversation adds rows and distinct experts per step on both the CPU and the GPUs. Dense weights are read once per step for both, so total throughput rises as long as the CPU lane keeps up. Today: 55 tok/s total instead of 2 × 42. Once the CPU lane stops being the bottleneck, 2 × 45 looks plausible (estimate).
+A second conversation adds rows and distinct experts per step on both the CPU and the GPUs. Dense weights are read once per step for both, so total throughput rises as long as the CPU lane keeps up. Today: 55 tok/s total instead of 2 × 42. Two conversations are the natural case for pipelining (each one is a half), so once the lane is shorter and pipelined, 2 × 45 looks plausible (estimate).
 
 ## Prefill
 

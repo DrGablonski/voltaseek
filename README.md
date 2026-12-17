@@ -15,7 +15,7 @@ Two Tesla V100 16 GB · two Xeon E5-2680 v4 (Broadwell) · 160 GB DDR4 · one HP
 
 | | Dec 15 (stock engine) | **Dec 17 (voltaseek, in production)** | Goal |
 |---|---:|---:|---:|
-| Decode, one user | 20–23 tok/s | **42–45 tok/s** | 75–90 tok/s (stretch 100) |
+| Decode, one user | 20–23 tok/s | **42–45 tok/s** | 75–90 tok/s (stretch 100, [roadmap](docs/ROADMAP.md)) |
 | Decode, two users (total) | – | **~55 tok/s** | ≥ 2 × 45 tok/s |
 | Prefill, agent turn on a cache hit (~2.6K new tokens) | – | **~720 tok/s** · TTFT 3.5 s | ≥ 1,000 tok/s · TTFT ≤ 2.5 s |
 | Long reads (~180K tokens, YOCO) | – | **~1,000 tok/s** | ≥ 1,500 tok/s |
@@ -31,13 +31,13 @@ voltaseek is a fork of [Project Maya](https://github.com/mw00/project-maya) (v1.
   <img alt="One decode step: 28 ms GPU work, 27 ms GPUs idle waiting for the CPU lane, 4.5 ms drafter, 2.5 ms other; target 36 ms" src="assets/decode-step-light.svg">
 </picture>
 
-A decode step produces ~2.7 tokens (DSpark drafts + exact verification). Today the GPUs sit idle for almost half of every step, waiting for the CPU lane, which computes only ~11 % of the expert calls but on 2016-era cores. That is the main lever. The lane is bound by unpacking the 1–2-bit IQ weights (~17 GB/s per socket), not by DDR4 (~55 GB/s), so faster kernels and cheaper-to-decode formats for hot experts are where the time is.
+A decode step produces ~2.7 tokens (DSpark drafts + exact verification). Today the GPUs sit idle for almost half of every step, waiting for the CPU lane, which computes only ~11 % of the expert calls but on 2016-era cores. That is the main lever. The lane is bound by unpacking the 1–2-bit IQ weights (~17 GB/s per socket), not by DDR4 (~55 GB/s), so faster kernels and cheaper-to-decode formats for hot experts are where the time is. The engine already overlaps GPU and CPU inside each layer, but the GPU has too little of its own work there to hide the lane; beyond a shorter lane, the next step is pipelining two halves of each step so the GPU and the CPU work on different tokens at once.
 
 ## How far this hardware can go
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/ceiling-dark.svg">
-  <img alt="Single-user decode: 43 tok/s today, 55 with faster IQ kernels and recoded hot experts, 61 with overlap inside each layer, 75 with a leaner GPU path, 90 with better drafting, physical limit 190 (unreachable)" src="assets/ceiling-light.svg">
+  <img alt="Single-user decode: 43 tok/s today, 53 with a shorter CPU lane, 69 with GPU and CPU pipelined over two halves of each step, 87 with a leaner GPU path, 100 with better drafting, physical limit 190 (unreachable)" src="assets/ceiling-light.svg">
 </picture>
 
 The full derivation (HBM at 1,078 GB/s per GPU after a memory overclock, ~55 GB/s per NUMA node, PCIe x8/x16 latencies, 80 all-reduces per step) is in [docs/CEILING.md](docs/CEILING.md).

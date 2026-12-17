@@ -1,6 +1,6 @@
 # Roadmap
 
-**Goal: push DeepSeek-V4.1-Flash to the limit of this box (2× V100, 2× Broadwell), measured on real production traffic:** coding agents with long contexts, frequent cache hits, two or more users at once. Quality stays lossless relative to the approved baseline (routing level L1). Anything lossy needs a measurement and an explicit decision.
+**Goal: push DeepSeek-V4.1-Flash to the limit of this box (2× V100, 2× Broadwell), measured on real production traffic:** coding agents with long contexts, frequent cache hits, two or more users at once. Quality stays lossless relative to the approved baseline (routing level L1). Anything lossy needs a measurement and an explicit decision. No new hardware for now.
 
 Principle: **every idea gets implemented and measured, even if it promises 1–5 %.** Small wins add up. Decisions follow measurements, not estimates. Every change lands behind its own switch (default off), is A/B-measured on the real box, and is only enabled if it wins.
 
@@ -19,16 +19,31 @@ Principle: **every idea gets implemented and measured, even if it promises 1–5
 | Unexpected full re-reads | several per day | **0** | reuse-check event log |
 | Pause of user B while user A's prompt is read | up to ~7 s | **≤ 2 s** | gaps between stream events |
 | Context per slot | 262K, 2 slots | **4 slots × 350K** | engine start |
+| Server headroom while serving | ~4 GB available, IO pressure ~30 % (Dec 17) | **≥ 8 GB available, IO pressure < 10 %** | `free`, `/proc/pressure/io` |
 | Correctness | — | pair = solo bit-exact, needle test passes | pair check, `--opt15-check`, needle |
+
+## Decode: where the speed has to come from
+
+| Stage | Step | tok/s | Phase |
+|---|---|---|---|
+| Today | ~62 ms | ~43 | |
+| Shorter CPU lane (~23 → ~12 ms) | ~51 ms | ~53 | 2 |
+| Pipelining: GPU and CPU work on two halves at once | ~39 ms | ~69 | 3 |
+| Leaner GPU path (~28 → ~20 ms) | ~31 ms | ~87 | 4 |
+| Better drafting (3.3 instead of 2.7 tokens per step) | ~31 ms | ~100+ | 4 |
+
+Estimates from live counters, not measurements; derivation in [CEILING.md](CEILING.md). Overlap *inside* a layer is not on this list: the engine already does it (the GPU computes its own experts' gate/up while the CPU lane runs and waits only before the expert sum), and it hides almost nothing because the GPU's own expert work per layer is far shorter than the lane.
 
 ## Phases
 
 ### Phase 0: bugs out
-- [ ] Roll out B1–B3 ([BUGS.md](BUGS.md)) and the cache fix B4
+- [x] B1–B3 and B4 live since Dec 17, 19:13 UTC (image `opt14q`: #1743 indexer fix, TP prefill CPU mask, loop guard for DeepSeek content blocks; `MAYA_DS4_RESTORE_TAIL=16`, `MAYA_DS4_RESTORE_SHARED_ONLY=1`)
+- [ ] Pair-vs-solo check of `opt14q` (the first attempt failed on a harness bug, not on the engine; harness fixed)
 - [ ] B7: stop client system-prompt churn, verify in the reuse log
 
 ### Phase 1: measure opt15 and live switches
-Every switch alone, then the winners together (guide: `OPT15.md` on branch `opt15`):
+Every switch alone, then the winners together (guide: `OPT15.md` on branch `opt15`). Overnight A/B with `ab.sh` (control, candidate twice, control):
+- [ ] Merged, not yet measured live: `DS4_POOL_FETCH` (#1), `DS4_IQ1_FAST` (#4), `DS4_Q4X_FAST` (#3)
 - [ ] #1 YOCO mask (B5), #2 causal DraftCost (B6), #3 shared TP prefetch (recovers the overlap B2's fix cost)
 - [ ] #4 indexer weights once per chunk, #5 IQ experts by group size, #6 attention FP16 once per layer, #9 top-k filter
 - [ ] #7 heat only from cold prompts, #8 time-budgeted prompt pieces, #10 paired verification, #11 batch-invariance test
@@ -36,35 +51,42 @@ Every switch alone, then the winners together (guide: `OPT15.md` on branch `opt1
 - [ ] TP 4:5 on layers 0–19, once every path is verified to support it
 - [ ] Lossy, decision needed: `DS4_PROMPT_ROUTE_PRIOR=0.5` (+18 % prefill measured) with a needle test
 
-### Phase 2: the CPU lane, decode's critical path
-Today GPU0 waits ~27 of ~62 ms per step for the CPU and GPU1 is idle ~28 ms. Target: lane ≤ 12 ms and hidden behind GPU work.
-- [ ] CPU kernels at memory bandwidth: single-pass IQ1/IQ2/q4x, fused SwiGLU + activation quantisation, prefetch
-- [ ] NUMA-local workers: each socket only reads its own row half
-- [ ] **Each socket feeds "its" GPU** (socket 0 → GPU0 over x8, socket 1 → GPU1 over x16), matching the TP split. This removes the detour through the leader and the one-sided wait.
-- [ ] Overlap instead of waiting: GPU work of the layer keeps running while the CPU computes, and the CPU result is collected as late as possible
-- [ ] Fewer CPU experts for the same VRAM: placement by real load, recode cache by time saved per byte
-- [ ] Expected: ~54 tok/s (faster lane alone) to ~80 tok/s (lane hidden)
+### Phase 2: a shorter CPU lane (~43 → ~53 tok/s)
+Today GPU0 waits ~27 of ~62 ms per step for the CPU lane. The lane is bound by unpacking 1–2-bit IQ weights, not by DDR4. Every millisecond off the lane comes off the step almost one to one.
+- [x] Per-format kernel timings on the real box (Dec 17): `iq1x` only 14–21 % faster than `iq1_s`; `q4x`/`q4x16` are not faster than IQ2 with the old kernels, 8–25 % faster with `DS4_Q4X_FAST`. Recode cache cut 7 → 2 GB (RAM pressure), live
+- [ ] Lane census on real traffic (#6): which formats, experts and heat the lane actually computes, as the basis for placement and recoding
+- [ ] **LUT kernel for IQ1_S gate/up** (T-MAC style: weights repacked into bit planes, `vpshufb` table lookups, integer sums so the result stays bit-exact). Estimated 1.5–2× on gate/up (~62 % of the lane). Costs ~25–30 % more RAM per repacked expert, so hot experts only, under a RAM budget like the recode cache
+- [ ] Faster IQ2 down kernels (~34 % of the lane)
+- [ ] NUMA-local workers, each socket reads only its own row half; each socket feeds "its" GPU (socket 0 → GPU0 over x8, socket 1 → GPU1 over x16), matching the TP split (#7, draft)
+- [ ] Fewer CPU experts for the same VRAM: placement by real load, recode/LUT by time saved per byte
 
-### Phase 3: GPU side and drafting
-- [ ] GPU overhead per step ~28 → ~18 ms: fewer syncs, fusions (all-reduce + residual + RMSNorm + Q8), CUDA graphs over more of the step
+### Phase 3: pipelining (~53 → ~69 tok/s)
+The one remaining way to hide the lane. Split each decode step into two halves (the draft window's tokens, or two conversations): while the CPU computes half A's experts in layer *l*, the GPU runs half B's attention and routing in the same layer, then they swap. Causality allows it: B needs only A's K/V of layer *l*, not A's MoE result. The step then approaches max(GPU, CPU) instead of their sum. The same mechanism serves two users directly.
+- [ ] Measure first, without a window: how many experts the tokens of one step share (a shared expert is unpacked twice when the halves are split, and unpacking is the bottleneck), and how much GPU time per layer the lane can hide
+- [ ] Prototype behind a switch: two mailboxes per layer, two streams, TP2 all-reduce per half, CUDA graphs per half
+- [ ] Bit-exact against the unsplit step (a row's bits already do not depend on the window size), long pair and solo runs for hangs
+- [ ] Hardest change on the list: it rewrites the core decode loop, and failures show up as hangs, not wrong numbers
+
+### Phase 4: GPU side and drafting (~69 → 87–100 tok/s)
+- [ ] GPU work per step ~28 → ~20 ms: fewer syncs, fusions (all-reduce + residual + RMSNorm + Q8), CUDA graphs over more of the step
 - [ ] Balance TP in decode as well (GPU1 waits at the all-reduce today)
-- [ ] More tokens per step: 2-branch tree verify, stronger drafter, cost pruning. Every +0.3 tokens per step ≈ +10 %.
-- [ ] Target: 80–110 tok/s single user
+- [ ] More tokens per step: 2-branch tree verify, stronger drafter, cost pruning. Every +0.3 tokens per step ≈ +10 %
 
-### Phase 4: prefill and TTFT
+### Phase 5: prefill and TTFT
 - [ ] Fixed per-turn overhead ~1.6 s → < 0.4 s: rendering, tokenising, restore, piece start
-- [ ] Per-GPU, per-layer prefill profile with real DMA byte counts, then targeted kernel and balance work
-- [ ] Resume point on cancel: keep what was already read when a request is cancelled mid-prompt
+- [ ] Per-GPU, per-layer prefill profile with real DMA byte counts (#7 adds a byte trace), then targeted kernel and balance work
+- [ ] Resume point on cancel: keep what was already read when a request is cancelled mid-prompt (#7, draft)
 - [ ] Shared prefixes across sessions (same agent system prompt computed once), warm harness prefix across restarts
 - [ ] Adaptive CPU/GPU split in prefill (`k_eff`, cost-based cut)
 
-### Phase 5: more users, more context
+### Phase 6: more users, more context
 - [ ] 4 slots × 350K at unchanged single-user speed
 - [ ] Scheduling: time-budgeted reads, never pause the other answer longer than 2 s
-- [ ] Cheaper shared steps: paired verification, shared expert groups across conversations
+- [ ] Cheaper shared steps: paired verification, shared expert groups across conversations, pipelining (Phase 3) across the two conversations
 
-### Phase 6: engineering
+### Phase 7: engineering
+- [x] CI: `maya-ds4` build (CUDA 12.9, sm_70) and CPU kernel tests on every push; lane bench binaries as an artifact for timing on the real box
+- [ ] Server headroom: conversation folder from the HDD pool to SSD
 - [ ] Trim `engine/` to what `maya-ds4` needs, own CMake project
-- [ ] CI: build + CPU kernel tests on every push (GPU tests on the real box)
 - [ ] Per-turn metrics (prefill, TTFT, decode, cache hits, lane time) exported continuously
 - [ ] Automatic pair-vs-solo and needle test before every rollout
