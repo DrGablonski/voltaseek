@@ -1,6 +1,9 @@
 <div align="center">
 
-# voltaseek
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+  <img alt="voltaseek" src="assets/logo-light.svg" width="420">
+</picture>
 
 **DeepSeek-V4.1-Flash — a ~750B-parameter MoE — running at interactive speed on ~$1.5k of used 2016-era server hardware.**
 
