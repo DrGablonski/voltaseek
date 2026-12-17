@@ -1,5 +1,6 @@
 // src/ds4/ds4_kernels.cu - DeepSeek-V4.1's device kernels (see ds4_kernels.cuh).  No fast math here: the rotary
 // angles, the softmaxes and the roundings follow the reference's F32 arithmetic.  A window's token is blockIdx.y.
+#include "ds4_opt15.hpp"
 #include "ds4_kernels.cuh"
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_pdl.cuh"
@@ -2012,6 +2013,69 @@ __device__ __forceinline__ uint32_t topk_block(int n, int k, Key key, Emit emit)
     return thr;
 }
 
+// Maintain a stable list of source positions. After compaction the first k
+// already contain enough ties at the floor, so only strictly larger keys enter.
+// A dense/adversarial row falls back to the full radix scan after two refills.
+__global__ void __launch_bounds__(1024) rolling_topk15(const float* vals, long long stride, Rows r,
+                                                       const int* cand, int cand_stride, int blk,
+                                                       int* out, int out_stride) {
+    pdl_wait();
+    pdl_trigger();
+    constexpr int cap = 6144, max_k = 2048;
+    __shared__ int ids[cap], kept[max_k], counts[32], size;
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    int n, k;
+    rows_at(r, t, n, k);
+    if (n <= 0 || k <= 0) return;
+    vals += (long long) t * stride;
+    out += (size_t) t * out_stride;
+    const int* cd = cand ? cand + (size_t) t * cand_stride : nullptr;
+    auto emit = [&](int slot, int i) { out[slot] = cd ? cd[i / blk] * blk + i % blk : i; };
+    if (n <= k) {
+        for (int i = tid; i < n; i += blockDim.x) emit(i, i);
+        return;
+    }
+    auto full = [&] { topk_block<0>(n, k, [&](int i) { return ord_key(vals[i]); }, emit); };
+    if (n < 16384 || k > max_k) { full(); return; }
+    for (int i = tid; i < cap; i += blockDim.x) ids[i] = i;
+    if (!tid) size = cap;
+    __syncthreads();
+    auto key = [&](int i) { return ord_key(vals[ids[i]]); };
+    uint32_t floor = 0;
+    int rounds = 0;
+    for (int start = cap; start < n; start += blockDim.x) {
+        if (size > cap - (int) blockDim.x) {
+            if (++rounds > 2) { full(); return; }
+            floor = topk_block<1>(size, k, key, [&](int slot, int i) { kept[slot] = ids[i]; });
+            __syncthreads();
+            for (int i = tid; i < k; i += blockDim.x) ids[i] = kept[i];
+            if (!tid) size = k;
+            __syncthreads();
+        }
+        const int i = start + tid;
+        const unsigned mask = __ballot_sync(0xffffffffu, i < n && ord_key(vals[i]) > floor);
+        if (!lane) counts[warp] = __popc(mask);
+        __syncthreads();
+        if (!warp) {
+            const int v = counts[lane];
+            int scan = v;
+            for (int offset = 1; offset < 32; offset <<= 1) {
+                const int x = __shfl_up_sync(0xffffffffu, scan, offset);
+                if (lane >= offset) scan += x;
+            }
+            const int base = size;
+            __syncwarp();
+            counts[lane] = base + scan - v;
+            if (lane == 31) size = base + scan;
+        }
+        __syncthreads();
+        if (mask & (1u << lane)) ids[counts[warp] + __popc(mask & ((1u << lane) - 1))] = i;
+        __syncthreads();
+    }
+    // Even when size == k the baseline emits strictly-greater keys before ties.
+    topk_block<0>(size, k, key, [&](int slot, int i) { emit(slot, ids[i]); });
+}
+
 // a block a row: the k-th largest key by four 8-bit radix passes, then everything above it and enough of its ties
 __global__ void __launch_bounds__(1024) topk_kernel(const float* __restrict__ vals, long long stride, Rows r,
                                                     const int* __restrict__ cand, int cand_stride, int blk,
@@ -2276,7 +2340,7 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_kernel(const float* __re
     int n_win, n_sel, w0;
     if (ar.gen) {
         const long long ta = ar.t0 + t, pa = ar.p0 + ta;
-        const long long first = max((long long) ar.win - ar.p0, ta + 1);   // the window buffer row of max(0, pa - win + 1)
+        const long long first = max((long long) ar.win - ar.p0 + ar.lo, ta + 1);   // the window buffer row of max(ar.lo, pa - win + 1)
         w0 = (int) first;
         n_win = (int) (ar.win + ta - first + 1);
         n_sel = ar.R > 0 ? (int) min((long long) ar.kcap, (pa + 1) / ar.R) : 0;
@@ -2503,7 +2567,7 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
     int n_win, n_sel, w0;
     if (ar.gen) {
         const long long ta = ar.t0 + t, pa = ar.p0 + ta;
-        const long long first = max((long long) ar.win - ar.p0, ta + 1);
+        const long long first = max((long long) ar.win - ar.p0 + ar.lo, ta + 1);
         w0 = (int) first;
         n_win = (int) (ar.win + ta - first + 1);
         n_sel = ar.R > 0 ? (int) min((long long) ar.kcap, (pa + 1) / ar.R) : 0;
@@ -2712,7 +2776,7 @@ __global__ void __launch_bounds__(kThreads * G) sparse_attn_wmma_kernel(const fl
     int n_win, n_sel, w0;
     if (ar.gen) {
         const long long ta = ar.t0 + t, pa = ar.p0 + ta;
-        const long long first = max((long long) ar.win - ar.p0, ta + 1);
+        const long long first = max((long long) ar.win - ar.p0 + ar.lo, ta + 1);
         w0 = (int) first;
         n_win = (int) (ar.win + ta - first + 1);
         n_sel = ar.R > 0 ? (int) min((long long) ar.kcap, (pa + 1) / ar.R) : 0;
@@ -2949,7 +3013,7 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_mma_kernel(const float* 
     int n_win, n_sel, w0;
     if (ar.gen) {
         const long long ta = ar.t0 + t, pa = ar.p0 + ta;
-        const long long first = max((long long) ar.win - ar.p0, ta + 1);
+        const long long first = max((long long) ar.win - ar.p0 + ar.lo, ta + 1);
         w0 = (int) first;
         n_win = (int) (ar.win + ta - first + 1);
         n_sel = ar.R > 0 ? (int) min((long long) ar.kcap, (pa + 1) / ar.R) : 0;
@@ -5323,6 +5387,34 @@ void topk(const float* vals, long long stride, int T, const Rows& r, const int* 
             return;
         }
     }
+    if (DS4_OPT15(TOPK) && !sc && (r.gen == 1 || r.gen == 3) && stride >= 16384 &&
+        (r.p0 + T) / r.R >= 16384 && (r.gen != 3 || (long long) r.ccap * r.blk >= 16384)) {
+        pdl_launch(rolling_topk15, T, 1024, 0, s, vals, stride, r, cand, cand_stride, blk, out, out_stride);
+        if (!DS4_OPT15(CHECK)) return;
+        // Test the actual remapped IDs, including the precise order of all ties.
+        std::vector<int> got((size_t) T * out_stride), ref(got.size());
+        auto read = [&](std::vector<int>& v) {
+            if (cudaMemcpyAsync(v.data(), out, v.size() * sizeof(int), cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+                cudaStreamSynchronize(s) != cudaSuccess) {
+                std::fprintf(stderr, "opt15 topk read failed\n");
+                std::abort();
+            }
+        };
+        read(got);
+        pdl_launch(topk_kernel, T, 1024, 0, s, vals, stride, r, cand, cand_stride, blk, out, out_stride);
+        read(ref);
+        for (int t = 0; t < T; ++t) {
+            const size_t j = (size_t) t * out_stride;
+            const int count = std::min(r.kcap, (int) ((r.p0 + t + 1) / r.R));
+            if (std::memcmp(&got[j], &ref[j], count * sizeof(int))) {
+                std::fprintf(stderr, "opt15 topk mismatch pos=%lld gen=%d\n", (long long) r.p0 + t, r.gen);
+                std::abort();
+            }
+        }
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) std::fprintf(stderr, "opt15 topk reference comparison active\n");
+        return;
+    }
     pdl_launch(topk_kernel, T, 1024, 0, s, vals, stride, r, cand, cand_stride, blk, out, out_stride);
 }
 
@@ -5404,7 +5496,7 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
     int n_win, n_sel, w0;
     if (ar.gen) {
         const long long ta = ar.t0 + t, pa = ar.p0 + ta;
-        const long long first = max((long long) ar.win - ar.p0, ta + 1);
+        const long long first = max((long long) ar.win - ar.p0 + ar.lo, ta + 1);
         w0 = (int) first;
         n_win = (int) (ar.win + ta - first + 1);
         n_sel = ar.R > 0 ? (int) min((long long) ar.kcap, (pa + 1) / ar.R) : 0;
