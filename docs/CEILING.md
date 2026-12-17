@@ -50,7 +50,7 @@ The engine already overlaps inside a layer: the GPU publishes the layer's routin
 | + better drafting (3.3 instead of 2.7 tokens per step) | ~31 ms | ~100+ |
 | Physics (unreachable) | ~14 ms | ~190 |
 
-**Target: 75–90 tok/s for one user, 100 as a stretch.** Beyond ~53 tok/s everything hinges on pipelining, which is unproven here: if the two halves of a step share many experts, the CPU unpacks those twice, and unpacking is the bottleneck. The [experimental implementation](BENCHMARKS.md#tp2-decode-pipeline) can measure this on unsplit windows. No speedup has been established.
+**Target: 75–90 tok/s for one user, 100 as a stretch.** Beyond ~53 tok/s everything hinges on pipelining, which is unproven here: if the two halves of a step share many experts, the CPU unpacks those twice, and unpacking is the bottleneck. First measurement of the [implementation](BENCHMARKS.md#tp2-decode-pipeline) (Dec 17): +27 % for two conversations, +0–17 % for one user, with split windows still running without CUDA graphs.
 
 ## Two users
 

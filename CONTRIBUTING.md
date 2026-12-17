@@ -1,0 +1,26 @@
+# Contributing
+
+voltaseek serves real traffic on one box (2× V100 16 GB, 2× Xeon E5-2680 v4, 160 GB DDR4). Contributors usually do not have that box, so work is split by what can be tested where.
+
+## Where to start
+
+The list of open tasks is in [docs/ROADMAP.md#open-tasks](docs/ROADMAP.md#open-tasks), each with an issue.
+
+- **`cpu-only`**: CPU-lane kernels and tooling. Fully testable without GPUs: the `cpu-lane` CI job builds and runs the `ds4_*` tests (including an AVX2-forced rerun) and uploads the bench binaries as the `ds4-cpu-benches` artifact. The maintainer times that artifact on the box and posts the numbers in the PR.
+- **`needs-gpu-box`**: correctness and timing need the real GPUs. Usually done by the maintainer.
+
+Comment on the issue before you start, so two people do not build the same thing.
+
+## Rules for a PR
+
+1. **Behind a switch, off by default.** Read `MAYA_DS4_<NAME>` first, then `DS4_<NAME>`. With the switch unset, behaviour must not change.
+2. **Bit-exact unless stated otherwise.** Pair = solo and GPU/CPU parity depend on it. Add or extend a test that compares against the existing path bit for bit. Anything lossy needs a measurement and an explicit decision by the maintainer.
+3. **Target Broadwell AVX2.** No AVX-512 on the box. Other paths may exist but are not measured.
+4. **CI green** (`server`, `cpu-lane`, `maya-ds4` for sm_70).
+5. **Document the switch** and how to measure it in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+## How changes reach production
+
+CI green → merge to `main` (switch off) → A/B on the box (control, candidate, candidate, control, warm) → switch enabled in production only if it wins and the pair-vs-solo check passes → [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md) updated with the numbers.
+
+The engine's general contributor notes from Project Maya are in [engine/CONTRIBUTING.md](engine/CONTRIBUTING.md).

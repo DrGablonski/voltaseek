@@ -16,7 +16,7 @@ Two Tesla V100 16 GB · two Xeon E5-2680 v4 (Broadwell) · 160 GB DDR4 · one HP
 | | Dec 15 (stock engine) | **Dec 17 (voltaseek, in production)** | Goal |
 |---|---:|---:|---:|
 | Decode, one user | 20–23 tok/s | **42–45 tok/s** | 75–90 tok/s (stretch 100, [roadmap](docs/ROADMAP.md)) |
-| Decode, two users (total) | – | **~55 tok/s** | ≥ 2 × 45 tok/s |
+| Decode, two users (total) | – | **~55–60 tok/s** (76 on `main` with the decode pipeline, not yet in production) | ≥ 2 × 45 tok/s |
 | Prefill, agent turn on a cache hit (~2.6K new tokens) | – | **~720 tok/s** · TTFT 3.5 s | ≥ 1,000 tok/s · TTFT ≤ 2.5 s |
 | Long reads (~180K tokens, YOCO) | – | **~1,000 tok/s** | ≥ 1,500 tok/s |
 
@@ -54,6 +54,10 @@ The full derivation (HBM at 1,078 GB/s per GPU after a memory overclock, ~55 GB/
 | [docs/HISTORY.md](docs/HISTORY.md) | Three days of optimisation, what worked and what didn't |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Numbers, profiles and how they were measured |
 | [engine/](engine) | The engine (`engine/src/ds4`) and server (`engine/serve`) |
+
+## Contributing
+
+Open tasks with their issue, whether they need the GPU box, and who has them: [docs/ROADMAP.md#open-tasks](docs/ROADMAP.md#open-tasks). CPU-lane work is testable without GPUs (label `cpu-only`); the maintainer times it on the real box. Rules: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Build
 

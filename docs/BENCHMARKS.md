@@ -51,7 +51,20 @@ and append `--threads 14`. Follow the warm-up and control order above.
 
 ## TP2 decode pipeline
 
-Experimental, off by default. No measured throughput gain yet. In a historical
+Off by default. Measured on the box on Dec 17, 2026 with the resident bench (one loaded model, warm, runs
+interleaved with and without the switch, median of four each after warm-up, greedy, `MAYA_DS4_FLY_WINDOW=0`):
+
+| Case | `DS4_LANE_PIPE` off | on (`min_rows` 2) |
+|---|---:|---:|
+| Two conversations, shared drafting, total | 60.1 tok/s | **76.3 tok/s (+27 %)** |
+| One user, Python task | 47.4 | 49.9 (+5 %) |
+| One user, technical explanation | 38.8 | 38.4 (±0) |
+| One user, synthetic prompt | 54.3 | 63.8 (+17 %) |
+
+Outputs were token-identical in all 58 runs; draft acceptance was identical between modes. Split windows run
+without CUDA graph replay (#12). `min_rows` 3–5 gave similar results to 2, 6 was worse.
+
+In a historical
 sample of 384 nonempty CPU lane requests, 2,807 picks formed 2,026 entries
 (up to eight rows per entry). Those counters lack the row membership needed
 to predict the extra work of a split.
