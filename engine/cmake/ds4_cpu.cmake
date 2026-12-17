@@ -126,6 +126,16 @@ foreach(_fast 0 1)
   set_tests_properties(ds4_iq1_fast${_fast} PROPERTIES ENVIRONMENT DS4_IQ1_FAST=${_fast} TIMEOUT 120
                        SKIP_RETURN_CODE 77)
 endforeach()
+# the AVX2 IQ2 rows and the recode cache's 4-bit forms (q4x, q4x16 from IQ2_XXS / IQ2_XS / IQ2_S) against ggml-cpu's dot
+# bit for bit, 1-8 tokens, with DS4_Q4X_FAST off and on (no GPU); --bench --threads N times them (weight GB/s)
+add_executable(ds4_iq2_rows_test tests/ds4_iq2_rows_test.cpp src/ds4/ds4_iq_cpu.cpp)
+target_include_directories(ds4_iq2_rows_test PRIVATE third_party/ggml)
+target_link_libraries(ds4_iq2_rows_test PRIVATE maya_kernels_cpu)
+foreach(_fast 0 1)
+  add_test(NAME ds4_iq2_rows_fast${_fast} COMMAND ds4_iq2_rows_test)
+  set_tests_properties(ds4_iq2_rows_fast${_fast} PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
+                       ENVIRONMENT "DS4_Q4X_FAST=${_fast};DS4_IQ_OWN=1;DS4_IQ512=0;DS4_IQ_AVX2=1;DS4_Q4XV=0")
+endforeach()
 add_executable(ds4_reader_cpus_test tests/ds4_reader_cpus_test.cpp)
 target_include_directories(ds4_reader_cpus_test PRIVATE src)
 add_test(NAME ds4_reader_cpus_test COMMAND ds4_reader_cpus_test)
