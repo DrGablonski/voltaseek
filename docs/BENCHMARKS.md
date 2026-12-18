@@ -426,6 +426,51 @@ A kernel gain measured here is the lane's, not the model's: the lane is ~40 laye
 spends time on GPU work, transfers and waits, so a few percent here is a fraction of that in tok/s. Decide on repeated ABBA,
 never on one run; the CI profile is synthetic, so use a census of the box for numbers worth quoting.
 
+### Recode plan (`MAYA_DS4_Q4X_PLAN=gain`)
+
+The recode cache's preload ranks experts by `(profile hits + 1) x 2.5` (iq1x / iq1_lut layers) or `x 1.0` and converts both roles
+(gate+up, down) of every pick. `MAYA_DS4_Q4X_PLAN=gain` (fallback `DS4_Q4X_PLAN`; off by default: unset = the score above, byte for
+byte) instead plans over *roles*: a copy of one expert's gate+up or down is worth
+
+```
+saving = horizon x rate x sum_nt share(nt) x blocks x (t_raw(role, kind, nt) - t_recoded(role, kind, nt))
+build  = conversion ns a block x blocks x nodes / conversion threads
+```
+
+and the roles with the most `(saving - build)` per byte are taken under the same slab cap (`MAYA_DS4_Q4X_GB` x
+`MAYA_DS4_Q4X_PRELOAD` %). A role whose recoded form is not faster than the raw rows at the token counts it will see, or too cold to
+repay its build within the horizon, is never chosen; a pick may hold gate+up only or down only (the lane serves `gu_p` / `dn_p`
+independently). The rate is the layer's `entries_per_layer_step` (3) spread by the profile's hits; the token mix is a documented
+default (the CI profile's). Runtime promotion (`MAYA_DS4_Q4X_HITS`) is unchanged: it fills what the preload left, whole experts,
+never evicts. The preload logs `ds4: recode plan (gain): ...` with the bytes and the expected saving a decode step. Code:
+`src/ds4/ds4_recode_plan.hpp` (pure C++, tests in `tests/ds4_recode_plan_test.cpp`).
+
+The gain table is ns a 256-weight block, raw and recoded, per role, kind (1 q4x, 2 iq1x, 3 / 4 q4x16, 5 iq1_lut) and tokens an entry.
+The built-in one was measured on the dev machine (Haswell-EP): **calibrate your own** on the box, one socket, idle, under the bench
+lock, then point the engine at it:
+
+```bash
+numactl -N0 -m0 build/cpu/ds4_lane_bench --gain-calibrate gain.csv --threads 14      # ~10 s; --only gu:2,dn:1 for a subset
+MAYA_DS4_Q4X_PLAN=gain MAYA_DS4_Q4X_GAIN=gain.csv MAYA_DS4_Q4X_GB=... maya-ds4 ...
+```
+
+`--gain-calibrate` streams whole experts' matrices (more than L3) through the lane's 64-row jobs for nt = 1..8, raw rows (the
+production dispatch with the environment's switches) against each recoded form, and writes the median of the passes. The CSV
+(`#` comments; a file replaces the built-in points of every `(role, kind)` it mentions, interpolating between the nt it gives):
+
+```
+gain,<gu|dn>,<kind 1-5>,<nt 1-16>,<raw ns a block>,<recoded ns a block>
+conv,<kind 1-5>,<ns a block, one thread's conversion>
+param,<horizon_steps|entries_per_layer_step|conv_threads>,<value>     # defaults 20000, 3, 16
+```
+
+A malformed file is reported (`ds4: recode plan: <file>: line N: ...`) and the built-in table stays. Offline, the replay bench
+compares the policies at an identical byte budget: `--recode-policy prof|gain [--recode-gain gain.csv] [--recode-horizon N]
+--recode-pct P` (P % of what every candidate needs; `--recode-mb` as before), `--recode-seed S` (the policy sees seed S's hot set
+while the replay runs another: the hot set moved), `--job-rows GU,DN` and `--act-local` (job size / remote-activation
+sensitivity, bench only). Use `numactl -N1 -m1 ... --parts 1 --threads 14` on a machine whose node 0 is short of RAM: a part that
+spills to the other node (`MPOL_PREFERRED`) makes the recoded copies, allocated last, slower than they are.
+
 ### DeepSeek answer boundaries (#1392)
 
 Set `MAYA_DS4_RECLOSE_STRICT=1` (fallback `DS4_RECLOSE_STRICT=1`) for
