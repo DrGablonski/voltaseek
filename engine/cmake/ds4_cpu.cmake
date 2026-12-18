@@ -153,6 +153,13 @@ endforeach()
 add_test(NAME ds4_iq2_rows_selective COMMAND ds4_iq2_rows_test)
 set_tests_properties(ds4_iq2_rows_selective PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
                      ENVIRONMENT "DS4_IQ2_FAST=1;DS4_IQ2_SELECTIVE=1;DS4_IQ_OWN=1;DS4_IQ512=0;DS4_IQ_AVX2=1;DS4_Q4XV=0")
+# the second AVX2 down form (DS4_IQ2_FAST2) and DS4_IQ2_SELECT's per-format widths ('|' separates formats: no list quoting)
+add_test(NAME ds4_iq2_rows_fast2 COMMAND ds4_iq2_rows_test)
+set_tests_properties(ds4_iq2_rows_fast2 PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77
+                     ENVIRONMENT "DS4_IQ2_FAST2=1;DS4_IQ_OWN=1;DS4_IQ512=0;DS4_IQ_AVX2=1;DS4_Q4XV=0")
+add_test(NAME ds4_iq2_rows_select COMMAND ds4_iq2_rows_test)
+set_tests_properties(ds4_iq2_rows_select PROPERTIES TIMEOUT 240 SKIP_RETURN_CODE 77
+                     ENVIRONMENT "DS4_IQ2_FAST=1;DS4_IQ2_FAST2=1;DS4_IQ2_SELECT=xxs:1-4,8|xs:2-4|s:5,7,9,11,13,15;DS4_IQ_OWN=1;DS4_IQ512=0;DS4_IQ_AVX2=1;DS4_Q4XV=0")
 add_executable(ds4_reader_cpus_test tests/ds4_reader_cpus_test.cpp)
 target_include_directories(ds4_reader_cpus_test PRIVATE src)
 add_test(NAME ds4_reader_cpus_test COMMAND ds4_reader_cpus_test)
