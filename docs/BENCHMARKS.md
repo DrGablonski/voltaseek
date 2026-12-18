@@ -290,6 +290,25 @@ precedence over the matching `DS4_...` variable. The two switches are independen
   leaves IQ2_FAST off until explicitly enabled. Without the restriction
   IQ2_FAST retains its original coverage. Cached down rows are unchanged.
   Dispatch and fast-row accounting use the same eligibility check.
+* `MAYA_DS4_IQ2_FAST2=1` (default off) takes a second AVX2 form of the same
+  raw IQ2_XXS / IQ2_XS / IQ2_S down rows (`iq2v::fast_down2`). It packs Q8_K
+  per pass like IQ2_FAST but takes up to eight tokens per pass (nt 1–16 are
+  cut into balanced passes: 9 = 5 + 4, 13 = 7 + 6, never 4 + 1), decodes the
+  next block ahead and keeps the eight chunk sums of a token in registers. It
+  is bit-exact to ggml-cpu's dot like the other forms (same int32 lanes, same
+  float steps) and needs F16C. IQ2_FAST2 wins over IQ2_FAST where both are on.
+  `iq_cpu_iq2_fast2_live(0 / 1 / -1)` is its live override (as
+  `iq_cpu_switches`'). The `DS4_LIVE_TUNE` key lives in `ds4_model.cu` and
+  is not wired here.
+* `MAYA_DS4_IQ2_SELECT=<spec>` (default unset) names, per format, the token
+  counts that take IQ2_FAST2 (else IQ2_FAST): `xxs:1,3-16|xs:2-16|s:3-5,7-16`
+  (`;` separates formats too; widths `n`, `a-b` within 1–16, `all`, `none`; a
+  format left out takes none). It generalises `MAYA_DS4_IQ2_SELECTIVE`, which
+  is its fixed table and keeps working without it. A spec that does not parse
+  is reported once and ignored. The table is static: nothing is timed at run
+  time. The spec above is what the Haswell development box measured as >= 3 %
+  faster than the lane's default rows in every repeat at 14 and 18 threads;
+  the Broadwell box has to confirm it.
 * In serve mode, set either switch in the `DS4_LIVE_TUNE` file for the next
   request boundary. The prefixed key wins within the file. Removing a key
   on reload restores its environment value. Switching the LUT on needs the
@@ -320,6 +339,14 @@ for on in 0 1 1 0; do
   MAYA_DS4_IQ2_FAST=$on numactl -N0 -m0 ./ds4_iq2_rows_test --bench --threads 14
 done
 ```
+
+`ds4_iq2_rows_test --bench --threads N` times, for nt 1–16, the lane's
+default rows (`def`: `iq_cpu_down` as the switches leave it), ggml-cpu's dot
+(`ggml`), IQ2_FAST (`fast`) and IQ2_FAST2 (`fast2`); the kernels take turns
+within each nt. `--kernels`, `--formats xxs,xs,s`, `--nt a-b` and `--width`
+narrow a run (keep each run under three minutes under the bench lock).
+`--abba SPEC` runs A B B A of the default against FAST2 + `SELECT=SPEC`
+through the live switches and prints the ratio per format and token count.
 
 Compare median ns/block separately for each token count. Use IQ1 width
 5120 and IQ2 shape 5120×2304. The IQ1 test always prints raw and iq1x and
