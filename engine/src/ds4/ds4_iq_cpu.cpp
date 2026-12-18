@@ -23,6 +23,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -54,7 +55,8 @@
 namespace maya::ds4::gguf {
 
 namespace {
-std::atomic<int> live_iq1_lut{-1}, live_iq2_fast{-1};
+std::atomic<int> live_iq1_lut{-1}, live_iq2_fast{-1}, live_iq2_fast2{-1};
+std::atomic<uint64_t> live_iq2_select{0};   // (0: the environment's; else iq2_select_pack)
 
 bool iq_switch(const char* primary, const char* alias) {
     const char* v = std::getenv(primary);
@@ -100,6 +102,100 @@ bool iq_cpu_iq2_fast_enabled() {
 bool iq_cpu_iq2_selective() {
     static const bool selective = iq_switch("MAYA_DS4_IQ2_SELECTIVE", "DS4_IQ2_SELECTIVE");
     return selective;
+}
+
+bool iq_cpu_iq2_fast2_enabled() {
+    static const bool env = iq_switch("MAYA_DS4_IQ2_FAST2", "DS4_IQ2_FAST2");
+    const int live = live_iq2_fast2.load(std::memory_order_relaxed);
+    return live < 0 ? env : live != 0;
+}
+void iq_cpu_iq2_fast2_live(int on) { live_iq2_fast2.store(on, std::memory_order_relaxed); }
+
+bool iq_cpu_iq2_select_parse(const char* spec, uint32_t m[3], std::string* err) {
+    const auto fail = [&](const std::string& why) {
+        if (err != nullptr) *err = why;
+        return false;
+    };
+    std::string s;
+    for (const char* c = spec; c != nullptr && *c; ++c)
+        if (!std::isspace((unsigned char) *c)) s += (char) std::tolower((unsigned char) *c);
+    uint32_t out[3] = {0, 0, 0};
+    bool seen[3] = {false, false, false}, any = false;
+    for (size_t pos = 0; pos < s.size();) {
+        size_t semi = s.find_first_of(";|", pos);   // ('|' as ';': a shell / CMake list needs no quoting)
+        if (semi == std::string::npos) semi = s.size();
+        const std::string part = s.substr(pos, semi - pos);
+        pos = semi + 1;
+        if (part.empty()) continue;   // (a trailing or doubled separator)
+        const size_t colon = part.find(':');
+        if (colon == std::string::npos) return fail("'" + part + "': expected <format>:<widths>");
+        const std::string name = part.substr(0, colon);
+        const int k = name == "xxs" || name == "iq2_xxs" ? 0 : name == "xs" || name == "iq2_xs" ? 1
+                    : name == "s" || name == "iq2_s" ? 2 : -1;
+        if (k < 0) return fail("unknown format '" + name + "' (xxs, xs, s)");
+        if (seen[k]) return fail("format '" + name + "' twice");
+        seen[k] = any = true;
+        const std::string w = part.substr(colon + 1);
+        if (w == "none") continue;
+        if (w == "all") {
+            out[k] = 0x1fffeu;
+            continue;
+        }
+        for (size_t q = 0; q <= w.size();) {
+            size_t comma = w.find(',', q);
+            if (comma == std::string::npos) comma = w.size();
+            const std::string item = w.substr(q, comma - q);
+            q = comma + 1;
+            const size_t dash = item.find('-');
+            const auto num = [&](const std::string& t, int& v) {
+                if (t.empty() || t.size() > 2 || t.find_first_not_of("0123456789") != std::string::npos) return false;
+                v = std::atoi(t.c_str());
+                return v >= 1 && v <= 16;
+            };
+            int lo = 0, hi = 0;
+            if (dash == std::string::npos ? !num(item, lo) || (hi = lo, false)
+                                          : !num(item.substr(0, dash), lo) || !num(item.substr(dash + 1), hi) || hi < lo)
+                return fail("bad width '" + item + "' in '" + part + "' (1-16, a-b, all, none)");
+            for (int nt = lo; nt <= hi; ++nt) out[k] |= 1u << nt;
+        }
+    }
+    if (!any) return fail("empty spec");
+    std::memcpy(m, out, sizeof(out));
+    return true;
+}
+namespace {
+uint64_t iq2_select_pack(const uint32_t m[3]) {
+    // (16 bits a format: bit nt - 1 is width nt)
+    return (1ull << 63) | (uint64_t) ((m[0] >> 1) & 0xffffu) | (uint64_t) ((m[1] >> 1) & 0xffffu) << 16 |
+           (uint64_t) ((m[2] >> 1) & 0xffffu) << 32;
+}
+// MAYA_DS4_IQ2_SELECT (read once; an empty value is the same as unset, an invalid one is reported and ignored)
+uint64_t iq2_select_env() {
+    static const uint64_t env = [] {
+        const char* v = std::getenv("MAYA_DS4_IQ2_SELECT");
+        const char* name = "MAYA_DS4_IQ2_SELECT";
+        if (!v) v = std::getenv("DS4_IQ2_SELECT"), name = "DS4_IQ2_SELECT";
+        uint32_t m[3];
+        std::string err;
+        if (v == nullptr || *v == 0) return (uint64_t) 0;
+        if (!iq_cpu_iq2_select_parse(v, m, &err)) {
+            std::fprintf(stderr, "ds4: %s ignored (%s): the IQ2 down kernels are chosen as without it\n", name, err.c_str());
+            return (uint64_t) 0;
+        }
+        return iq2_select_pack(m);
+    }();
+    return env;
+}
+}  // namespace
+bool iq_cpu_iq2_select_live(const char* spec) {
+    if (spec == nullptr) {
+        live_iq2_select.store(0, std::memory_order_relaxed);
+        return true;
+    }
+    uint32_t m[3];
+    if (!iq_cpu_iq2_select_parse(spec, m, nullptr)) return false;
+    live_iq2_select.store(iq2_select_pack(m), std::memory_order_relaxed);
+    return true;
 }
 
 #if defined(MAYA_NATIVE_EXPERTS)
@@ -3135,22 +3231,55 @@ bool iq_cpu_iq2_fast_ok(int type) {
     return false;
 }
 
-bool iq_cpu_iq2_fast_use(int type, int nt) {
-    if (nt < 1 || nt > 16 || !iq_cpu_iq2_fast_enabled()) return false;
-    // Keep only widths that won on both Broadwell sockets in both independent runs.
-    if (iq_cpu_iq2_selective()) {
+bool iq_cpu_iq2_fast2_ok(int type) {
+#if defined(IQ_X86)
+    if (!isa().avx2 || !isa().f16c) return false;
+    const auto check = [](int ty) {
+        for (int nt : {1, 2, 3, 5, 7, 8, 9, 16})
+            if (!iq1v_check_exact(ty, [ty](const uint8_t* w, size_t rb, int n, const void* const* ap, int count,
+                                           float* const* op, int r0, int r1) {
+                    kc::iq2v::fast_down2(ty, w, rb, n, ap, count, op, r0, r1);
+                }, nt)) return false;
+        return true;
+    };
+    if (type == GGML_TYPE_IQ2_XXS) { static const bool ok = check(GGML_TYPE_IQ2_XXS); return ok; }
+    if (type == GGML_TYPE_IQ2_XS) { static const bool ok = check(GGML_TYPE_IQ2_XS); return ok; }
+    if (type == GGML_TYPE_IQ2_S) { static const bool ok = check(GGML_TYPE_IQ2_S); return ok; }
+#else
+    (void) type;
+#endif
+    return false;
+}
+
+int iq_cpu_iq2_down_kernel(int type, int nt) {
+    const bool f1 = iq_cpu_iq2_fast_enabled(), f2 = iq_cpu_iq2_fast2_enabled();
+    if (nt < 1 || nt > 16 || (!f1 && !f2)) return 0;
+    const int k = type == GGML_TYPE_IQ2_XXS ? 0 : type == GGML_TYPE_IQ2_XS ? 1 : type == GGML_TYPE_IQ2_S ? 2 : -1;
+    // MAYA_DS4_IQ2_SELECT names the widths of each format that take the kernel (any other: the lane's usual rows); it
+    // replaces MAYA_DS4_IQ2_SELECTIVE's fixed table, which stays the choice without it
+    uint64_t sel = live_iq2_select.load(std::memory_order_relaxed);
+    if (sel == 0) sel = iq2_select_env();
+    if (sel != 0) {
+        if (k < 0 || !((sel >> (16 * k)) & (1u << (nt - 1)))) return 0;
+    } else if (iq_cpu_iq2_selective()) {
+        // Keep only widths that won on both Broadwell sockets in both independent runs.
         const bool xxs = type == GGML_TYPE_IQ2_XXS && (nt == 1 || nt == 2 || nt == 4 || nt == 8);
         const bool xs = type == GGML_TYPE_IQ2_XS && nt >= 2 && nt <= 4;
-        if (!xxs && !xs) return false;
+        if (!xxs && !xs) return 0;
     }
-    return iq_cpu_iq2_fast_ok(type);
+    if (f2 && iq_cpu_iq2_fast2_ok(type)) return 2;
+    if (f1 && iq_cpu_iq2_fast_ok(type)) return 1;
+    return 0;
 }
+
+bool iq_cpu_iq2_fast_use(int type, int nt) { return iq_cpu_iq2_down_kernel(type, nt) == 1; }
 
 void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
 #if defined(IQ_X86)
     if (r1 > r0 && nt > 0) {
-        if (iq_cpu_iq2_fast_use(f.td, nt))
-            return kc::iq2v::fast_down(f.td, down, f.d_row, f.n_ff, hq, nt, out, r0, r1);
+        if (const int k2 = iq_cpu_iq2_down_kernel(f.td, nt))
+            return k2 == 2 ? kc::iq2v::fast_down2(f.td, down, f.d_row, f.n_ff, hq, nt, out, r0, r1)
+                           : kc::iq2v::fast_down(f.td, down, f.d_row, f.n_ff, hq, nt, out, r0, r1);
         if (f.td == GGML_TYPE_IQ1_M && fast_iq1m_cfg().ok) {
             kc::iq1v::iq1m_down(down, f.d_row, f.n_ff, hq, nt, out, r0, r1, fast_iq1m_cfg().fma != 0);
             return;
@@ -3571,6 +3700,8 @@ void iq_cpu_q4x16_gate_up(const IqCpu&, const uint8_t*, const uint8_t*, const vo
 void iq_cpu_q4x16_down(const IqCpu&, const uint8_t*, const void* const*, int, float* const*, int, int) {}
 bool iq_cpu_iq2_fast_ok(int) { return false; }
 bool iq_cpu_iq2_fast_use(int, int) { return false; }
+bool iq_cpu_iq2_fast2_ok(int) { return false; }
+int iq_cpu_iq2_down_kernel(int, int) { return 0; }
 bool iq_cpu_iq1_lut_ok(int) { return false; }
 size_t iq_cpu_iq1_lut_row_bytes(int) { return 0; }
 void iq_cpu_iq1_lut_convert(const uint8_t*, size_t, int, int, uint8_t*) {}

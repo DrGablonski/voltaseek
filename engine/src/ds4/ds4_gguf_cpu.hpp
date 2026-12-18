@@ -123,6 +123,20 @@ bool iq_cpu_iq2_fast_ok(int type);
 /// Restrict the IQ2_FAST switch to measured AVX2 wins. Shared by dispatch and lane accounting.
 bool iq_cpu_iq2_selective();
 bool iq_cpu_iq2_fast_use(int type, int nt);
+/// MAYA_DS4_IQ2_FAST2 (default off): the second AVX2 form of the IQ2 down rows (iq2v::fast_down2), live override as
+/// iq_cpu_switches' (-1 restores the environment). fast2_ok: whether it gave ggml-cpu's bits here (a one-time check).
+bool iq_cpu_iq2_fast2_enabled();
+void iq_cpu_iq2_fast2_live(int on);
+bool iq_cpu_iq2_fast2_ok(int type);
+/// MAYA_DS4_IQ2_SELECT=<spec> (default unset: nothing changes) names the widths each IQ2 format takes the fast kernel
+/// (FAST2's, else FAST's) at, e.g. "xxs:1-4,8;xs:2-4;s:none"; a format left out takes none.  Formats xxs, xs, s;
+/// widths: n, a-b (1-16), all, none.  A bad spec is reported once and ignored.  It replaces IQ2_SELECTIVE's table.
+/// parse: spec -> the bit masks (bit nt) of IQ2_XXS, IQ2_XS, IQ2_S; select_live: a live spec (nullptr: the
+/// environment's), false when it does not parse.
+bool iq_cpu_iq2_select_parse(const char* spec, uint32_t masks[3], std::string* err);
+bool iq_cpu_iq2_select_live(const char* spec);
+/// The AVX2 down kernel for (type, nt) of one down call: 0 the lane's usual rows, 1 IQ2_FAST's, 2 IQ2_FAST2's.
+int iq_cpu_iq2_down_kernel(int type, int nt);
 /// IQ1_S gate/up recode. Allocate row_bytes(n) * round_up(rows, 16).
 bool iq_cpu_iq1_lut_ok(int type);
 size_t iq_cpu_iq1_lut_row_bytes(int n);
