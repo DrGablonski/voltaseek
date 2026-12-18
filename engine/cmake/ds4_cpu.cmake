@@ -130,7 +130,8 @@ if(_ds4_python3)
   set_tests_properties(ds4_lane_census_tool PROPERTIES FIXTURES_REQUIRED ds4_lane_census
                        PASS_REGULAR_EXPRESSION "recode cache now: 36 roles")
 endif()
-# IQ1_S's rows with DS4_IQ1_FAST off and on, iq1x and iq1_lut, against the original AVX2 rows and ggml-cpu's dot bit for bit,
+# IQ1_S's rows with DS4_IQ1_FAST off and on, the MAYA_DS4_IQ1_PF / IQ1X_PF / IQ1_FAST8 variants (forced in process, and
+# from the environment in ds4_iq1_fast_pf), iq1x and iq1_lut, against the original AVX2 rows and ggml-cpu's dot bit for bit,
 # 1-16 tokens (no GPU; includes ds4_iq_cpu.cpp as ds4_iq1_bench does); --bench --threads N times them
 add_executable(ds4_iq1_fast_test tests/ds4_iq1_fast_test.cpp)
 target_include_directories(ds4_iq1_fast_test PRIVATE third_party/ggml)
@@ -140,6 +141,9 @@ foreach(_fast 0 1)
   set_tests_properties(ds4_iq1_fast${_fast} PROPERTIES ENVIRONMENT DS4_IQ1_FAST=${_fast} TIMEOUT 120
                        SKIP_RETURN_CODE 77)
 endforeach()
+add_test(NAME ds4_iq1_fast_pf COMMAND ds4_iq1_fast_test)
+set_tests_properties(ds4_iq1_fast_pf PROPERTIES ENVIRONMENT "MAYA_DS4_IQ1_PF=1;MAYA_DS4_IQ1X_PF=1;MAYA_DS4_IQ1_FAST8=1" TIMEOUT 120
+                     SKIP_RETURN_CODE 77)
 # the AVX2 IQ2 rows and the recode cache's 4-bit forms (q4x, q4x16 from IQ2_XXS / IQ2_XS / IQ2_S) against ggml-cpu's dot
 # bit for bit, 1-16 tokens, with DS4_IQ2_FAST and DS4_Q4X_FAST off and on (no GPU); --bench --threads N times them (weight GB/s)
 add_executable(ds4_iq2_rows_test tests/ds4_iq2_rows_test.cpp src/ds4/ds4_iq_cpu.cpp)
