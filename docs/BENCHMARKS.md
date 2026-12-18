@@ -379,6 +379,53 @@ Use measured `--bw iq1_lut=...` for a lane census containing cache kind 5.
 
 `DS4_LANE_CENSUS=<file>` (off by default) counts, per layer and expert, the decode lane's calls, rows and how many of them the recode cache served. The engine writes the file every `DS4_LANE_CENSUS_SEC` seconds (60) and at exit. `python3 engine/tools/ds4_lane_census.py <file> --bw iq1_s=…,iq1x=…` turns it into lane time by format, heat concentration, the ms per step that more recode budget would save (best value per GB first), how well the current recode budget is spent, and how much RAM cold copies hold. Calibrate `--bw` (GB/s per socket, in each format's own bytes) on the box with `ds4_iq1_fast_test --bench` and `ds4_iq2_rows_test --bench`.
 
+### Replay bench (census profile)
+
+`ds4_lane_bench --replay` times the CPU lane on the calls a real decode made, without a model, a GPU or any prompt: the
+census's *shape* (format per layer, experts per call, tokens per expert, expert reuse, heat) is replayed on synthetic
+weights through the same `gg::iq_cpu_*` entry points the engine uses, so every kernel switch runs through the real dispatch.
+
+1. Count on the box. The totals of `DS4_LANE_CENSUS` are enough (the histograms are then estimated and marked `est=1`);
+   `DS4_LANE_CENSUS_GROUPS=1` (`MAYA_DS4_` first, off by default, no engine decision reads it) adds the counted ones:
+   tokens per expert (`G`), experts per call (`C`), reuse distance in lane calls (`R`):
+   `MAYA_DS4_LANE_CENSUS=/tmp/census.csv MAYA_DS4_LANE_CENSUS_GROUPS=1 maya-ds4 ...`
+2. Export the anonymised profile (counts only, no expert ids, tokens or prompts):
+   `python3 engine/tools/ds4_lane_census.py /tmp/census.csv --export-profile lane_profile.txt`
+   (`--synthetic --seed 7 --layers 8 --export-profile out.txt` writes a plausible one; `engine/tests/data/ds4_lane_profile_ci.txt` is CI's).
+3. Replay it, one socket (14 cores) or both, after a 65 s warm-up, ABBA / BAAB of live switches over an identical sequence:
+
+```bash
+numactl -N0,1 -m0,1 build/cpu/ds4_lane_bench --replay lane_profile.txt --seed 1 --steps 100 --parts 2 --threads 28 \
+  --warmup-s 65 --abba "iq1_lut=0;iq1_lut=1" --rounds 3 --recode iq1_lut --recode-mb 400 --json replay.jsonl
+numactl -N0 -m0 build/cpu/ds4_lane_bench --replay lane_profile.txt --parts 1 --threads 14 --check --recode iq1x --recode-mb 400
+```
+
+`--parts 2` is the engine's NUMA split (part X: gate / up rows `FF/2`, down rows `E/2`, weights on node X, one pool a node on
+its physical cores). `--abba "<A>;<B>"` takes comma lists of live switches (`name=value`; `iq1_lut`, `iq2_fast`; one line in
+`ds4_iq_cpu.cpp`'s `kLive` adds a switch; unnamed ones stay on their environment). A round is ABBA then BAAB; every segment
+replays the same steps, and the arms' output hashes must be bit-identical (exit 3 otherwise). `--check` runs the sequence once
+and compares every arm and the recoded copies with a raw control (all live switches 0, no recoded copy). `--recode iq1x|iq1_lut|none`
+with `--recode-mb` emulates the recode cache (`--recode-policy prof`: the engine's preload, `(heat+1) x 2.5` for iq1x / iq1_lut
+layers, x 1.0 others, greedy to the budget; reported in bytes). Same `--seed` = same sequence (the hash is printed); the
+generator is its own PRNG, not `std::` distributions.
+
+Weights are a pool of `--experts-per-layer P` experts per distinct format pair (layers with the same pair share it; the
+default keeps the set near 400 MB, far above L3 so it streams from DRAM; a real expert comes back ~40 layers later, never
+cache-resident, so reuse only matters for which experts the recode cache holds). Tokens per expert above 8 are split into
+entries of 8 (`kMxCpuMaxN`), as the chunk path does. MXFP4 layers are skipped. The batches are the steps arrangement
+(`DS4_CPU_FLOW=0`): same jobs and arithmetic as the flow tickets, but the phases do not overlap, so they time apart.
+
+Columns (ms a decode step = one pass over all replayed layers; median, min, max, IQR over steps and segments):
+`total` the calls' wall; `x-quant`, `h-quant` the serial activation quantisations on the caller; `gate/up`, `down` the phases'
+wall; `dispatch ovh` phase wall minus the busiest thread's job time (pool start, tail, stragglers); `wait` threads x phase wall
+minus all job time (idle threads); `kernel (sum)` the job times summed over threads. Then the call wall (median, IQR), per
+format pair, and per tokens-per-expert bucket the entries' kernel time (gate/up, down, per token; summed over threads), and the
+B/A ratio of the steps' median `total` for each adjacent segment pair and its median.
+
+A kernel gain measured here is the lane's, not the model's: the lane is ~40 layers x ~3 experts of a decode step that also
+spends time on GPU work, transfers and waits, so a few percent here is a fraction of that in tok/s. Decide on repeated ABBA,
+never on one run; the CI profile is synthetic, so use a census of the box for numbers worth quoting.
+
 ### DeepSeek answer boundaries (#1392)
 
 Set `MAYA_DS4_RECLOSE_STRICT=1` (fallback `DS4_RECLOSE_STRICT=1`) for
