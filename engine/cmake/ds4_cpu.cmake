@@ -89,6 +89,8 @@ target_link_libraries(ds4_par_bench PRIVATE maya_kernels_cpu)
 add_executable(ds4_lane_bench tests/ds4_lane_bench.cpp src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq_cpu.cpp)
 target_include_directories(ds4_lane_bench PRIVATE third_party/ggml)
 target_link_libraries(ds4_lane_bench PRIVATE maya_kernels_cpu)
+add_executable(ds4_lane_distribution_test tests/ds4_lane_distribution_test.cpp)
+add_test(NAME ds4_lane_distribution COMMAND ds4_lane_distribution_test)
 # ds4_lane_bench --replay on the committed CI profile (tests/data/ds4_lane_profile_ci.txt): the census's calls replayed
 # with tiny pools, the recoded forms and live switches against a raw control bit for bit (--check), an ABBA of the
 # live switches (no warm-up, 1 round: the arms must give the same output hashes), and the same seed twice = the same

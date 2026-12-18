@@ -59,6 +59,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -161,7 +162,7 @@ inline bool read_profile(const std::string& path, Profile& p, std::string& err) 
         }
     }
     for (const PLayer& l : p.layers)
-        if (l.K.size() != 17 || l.G.size() != 17 || l.R.size() != 5 || l.H.empty()) {
+        if (l.K.size() != 17 || l.G.size() != 17 || l.R.size() != 5 || std::none_of(l.H.begin(), l.H.end(), [](uint64_t w) { return w > 0; })) {
             err = "layer " + std::to_string(l.il) + ": histograms of the wrong size";
             return false;
         }
@@ -327,7 +328,7 @@ inline std::vector<RcPick> choose_recode(const std::vector<RcCand>& cand, uint64
 
 // ---- the sequence ----
 struct Ent {
-    int slot = 0, n = 0;
+    int slot = 0, n = 0, rank = 0;
 };
 struct CallPlan {
     int layer = 0;   // index into the replay's layers
@@ -347,7 +348,7 @@ struct Seq {
 struct LayerRun {
     const PLayer* p = nullptr;
     int pair = 0, P = 0;
-    Cdf K, G, R, H;
+    Cdf K, G, R;
     std::vector<int> perm;       // heat rank -> pool slot
     std::vector<int> perm_plan;  // the same for the recode policy's view of the heat (--recode-seed: the hot set the cache was built for)
 };
@@ -355,7 +356,10 @@ struct LayerRun {
 inline Seq generate(const std::vector<LayerRun>& L, uint64_t seed, int steps, uint64_t prof_steps) {
     Seq s;
     Rng rng(seed);
-    std::vector<std::vector<std::vector<int>>> hist(L.size());   // a layer's recent calls' slots, newest first
+    // Track logical experts before folding heat ranks onto the shared weight pools.
+    std::vector<std::vector<uint64_t>> last;
+    for (const LayerRun& lr : L) last.emplace_back(lr.p->H.size(), 0);
+    std::vector<uint64_t> calls(L.size());
     for (int st = 0; st < steps; ++st) {
         s.steps.emplace_back();
         for (size_t li = 0; li < L.size(); ++li) {
@@ -369,39 +373,41 @@ inline Seq generate(const std::vector<LayerRun>& L, uint64_t seed, int steps, ui
                 cp.xseed = (uint32_t) rng.next();
                 int k = lr.K.pick(rng) + 1;
                 if (k >= 17) k += (int) rng.below(4);
-                k = std::min(k, lr.P);
-                std::vector<int> cur;
-                auto in_cur = [&](int sl) { return std::find(cur.begin(), cur.end(), sl) != cur.end(); };
+                const uint64_t now = ++calls[li];
+                auto& seen = last[li];
+                const auto& heat = lr.p->H;
                 for (int e = 0; e < k; ++e) {
-                    int slot = -1;
-                    const int rb = lr.R.pick(rng);   // d1, d2_4, d5_16, d17plus, first
-                    auto& h = hist[li];
-                    if (rb < 4 && !h.empty()) {
-                        static const int lo[4] = {1, 2, 5, 17}, hi[4] = {1, 4, 16, 32};
-                        size_t lag = (size_t) (lo[rb] + (int) rng.below((uint64_t) (hi[rb] - lo[rb] + 1)));
-                        lag = std::min(lag, h.size());
-                        const std::vector<int>& prev = h[lag - 1];
-                        for (int t = 0; t < 4 && slot < 0; ++t) {
-                            const int c0 = prev[rng.below(prev.size())];
-                            if (!in_cur(c0)) slot = c0;
-                        }
+                    const int rb = lr.R.total() ? lr.R.pick(rng) : -1;
+                    // Sample heat conditioned on the requested last-use bucket. If the bucket
+                    // is empty (including cold start), use all remaining positive heat.
+                    auto eligible = [&](size_t r) {
+                        const uint64_t d = now - seen[r];
+                        return rb == (!seen[r] ? 4 : d <= 1 ? 0 : d <= 4 ? 1 : d <= 16 ? 2 : 3);
+                    };
+                    uint64_t all = 0, matched = 0;
+                    for (size_t r = 0; r < heat.size(); ++r) {
+                        if (seen[r] == now) continue;
+                        all += heat[r];
+                        if (eligible(r)) matched += heat[r];
                     }
-                    for (int t = 0; t < 16 && slot < 0; ++t) {
-                        const int c0 = lr.perm[(size_t) lr.H.pick(rng) % (size_t) lr.P];
-                        if (!in_cur(c0)) slot = c0;
+                    if (!all) break;   // K can exceed the observed support
+                    uint64_t draw = rng.below(matched ? matched : all);
+                    size_t rank = 0;
+                    for (; rank < heat.size(); ++rank) {
+                        if (seen[rank] == now || (matched && !eligible(rank))) continue;
+                        if (draw < heat[rank]) break;
+                        draw -= heat[rank];
                     }
-                    for (int c0 = 0; c0 < lr.P && slot < 0; ++c0)
-                        if (!in_cur(c0)) slot = c0;
-                    cur.push_back(slot);
+                    seen[rank] = now;
+                    const int slot = lr.perm[rank % (size_t) lr.P];
                     int n = lr.G.pick(rng) + 1;
                     if (n >= 17) n += (int) rng.below(4);
-                    for (; n > 0; n -= kMaxTok) cp.ents.push_back({slot, std::min(n, kMaxTok)});   // (entries of at most 8 tokens)
+                    for (; n > 0; n -= kMaxTok) cp.ents.push_back({slot, std::min(n, kMaxTok), (int) rank});   // (entries of at most 8 tokens)
                 }
-                hist[li].insert(hist[li].begin(), cur);
-                if (hist[li].size() > 32) hist[li].pop_back();
                 int slots = 0, mt = 0;
                 s.mix((uint64_t) st), s.mix((uint64_t) li), s.mix(cp.xseed), s.mix(cp.ents.size());
                 for (const Ent& en : cp.ents) {
+                    s.mix((uint64_t) en.rank);
                     s.mix((uint64_t) en.slot << 8 | (uint64_t) en.n);
                     slots += en.n, mt = std::max(mt, en.n);
                     s.tokens += (size_t) en.n;
@@ -783,7 +789,7 @@ inline int replay_main(int argc, char** argv) {
     }
     for (LayerRun& lr : L) {
         lr.P = P;
-        lr.K.set(lr.p->K), lr.G.set(lr.p->G), lr.R.set(lr.p->R), lr.H.set(lr.p->H);
+        lr.K.set(lr.p->K), lr.G.set(lr.p->G), lr.R.set(lr.p->R);
         for (int v = 0; v < 2; ++v) {   // (the heat rank -> pool slot map: a seeded shuffle; v 1: the policy's, --recode-seed)
             Rng pr((v ? plan_seed : seed) * 1000003ull + (uint64_t) lr.p->il);
             std::vector<int>& perm = v ? lr.perm_plan : lr.perm;
@@ -798,6 +804,21 @@ inline int replay_main(int argc, char** argv) {
     std::printf("replay: profile %s (%s, %zu layers, %llu steps), seed %llu: %d steps = %zu lane calls, %zu entries, %zu tokens, sequence hash %s\n",
                 profile_path.c_str(), prof.source.c_str(), L.size(), (unsigned long long) prof.steps, (unsigned long long) seed, steps,
                 seq.calls, seq.entries, seq.tokens, hbuf);
+    using Experts = std::set<std::pair<int, int>>;
+    Experts logical, pooled;
+    for (size_t i = 0; i < seq.steps.size(); ++i) {
+        Experts step_logical, step_pooled;
+        for (const CallPlan& cp : seq.steps[i]) {
+            for (const Ent& en : cp.ents) {
+                step_logical.emplace(cp.layer, en.rank);
+                step_pooled.emplace(L[(size_t) cp.layer].pair, en.slot);
+            }
+        }
+        logical.insert(step_logical.begin(), step_logical.end());
+        pooled.insert(step_pooled.begin(), step_pooled.end());
+        std::printf("replay: step %zu distinct layer/expert=%zu pool experts=%zu\n", i + 1, step_logical.size(), step_pooled.size());
+    }
+    std::printf("replay: overall distinct layer/expert=%zu pool experts=%zu\n", logical.size(), pooled.size());
     if (seq.calls == 0) {
         std::fprintf(stderr, "replay: the sequence has no lane call\n");
         return 2;
