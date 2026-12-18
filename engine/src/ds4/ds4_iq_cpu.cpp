@@ -1421,7 +1421,7 @@ IQ_F16C void iq1x_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
         for (int i = 0; i < nb; ++i) {
             if constexpr (PFD > 0) {
                 if (pf) {
-                        const char* const ahead = (const char*) x + (size_t) PFD * rb;
+                    const char* const ahead = (const char*) x + (size_t) PFD * rb;
                     _mm_prefetch(ahead + (size_t) i * sizeof(BlockIq1x), _MM_HINT_T0);
                     _mm_prefetch(ahead + (size_t) i * sizeof(BlockIq1x) + sizeof(BlockIq1x) - 1, _MM_HINT_T0);
                 }

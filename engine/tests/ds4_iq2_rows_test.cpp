@@ -349,7 +349,7 @@ bool dispatch_cases() {
                             else if (f1 && gg::iq_cpu_iq2_fast_ok(type)) want = 1;
                         }
                         const int got = gg::iq_cpu_iq2_down_kernel(type, nt);
-                        if (got != want || gg::iq_cpu_iq2_fast_use(type, nt) != (want == 1)) {
+                        if (got != want || gg::iq_cpu_iq2_fast_use(type, nt) != (want != 0)) {
                             std::fprintf(stderr,
                                          "IQ2 dispatch mismatch: type=%d nt=%d fast=%d fast2=%d spec=%d: kernel %d want %d\n",
                                          type, nt, live, live2, spec, got, want);
