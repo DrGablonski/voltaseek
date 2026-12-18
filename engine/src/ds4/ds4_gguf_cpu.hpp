@@ -113,6 +113,12 @@ void iq_cpu_q4x16_down(const IqCpu& f, const uint8_t* down, const void* const* h
 /// Decode experiments. -1 restores the environment, 0/1 override at request boundaries.
 void iq_cpu_switches(int lut, int fast);
 bool iq_cpu_iq1_lut_enabled();
+/// IQ1_S row variants (each default off; MAYA_DS4_<NAME> / DS4_<NAME> in the environment, bit-exact like the rows they
+/// replace). kIq1Pf: the raw rows prefetch the next row's lines while they work on this one (MAYA_DS4_IQ1_PF);
+/// kIq1xPf: the same for the iq1x recode (MAYA_DS4_IQ1X_PF). The setter takes -1 (the environment's value), 0 or 1.
+enum Iq1Variant { kIq1Pf = 0, kIq1xPf, kIq1Variants };
+void iq_cpu_iq1_variant_set(int variant, int value);
+bool iq_cpu_iq1_variant(int variant);
 bool iq_cpu_iq2_fast_enabled();
 bool iq_cpu_iq2_fast_ok(int type);
 /// Restrict the IQ2_FAST switch to measured AVX2 wins. Shared by dispatch and lane accounting.

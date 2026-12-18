@@ -55,6 +55,7 @@ namespace maya::ds4::gguf {
 
 namespace {
 std::atomic<int> live_iq1_lut{-1}, live_iq2_fast{-1};
+std::atomic<int> live_iq1_variant[kIq1Variants] = {-1, -1};
 
 bool iq_switch(const char* primary, const char* alias) {
     const char* v = std::getenv(primary);
@@ -71,6 +72,16 @@ bool iq_cpu_iq1_lut_enabled() {
     static const bool env = iq_switch("MAYA_DS4_IQ1_LUT", "DS4_IQ1_LUT");
     const int live = live_iq1_lut.load(std::memory_order_relaxed);
     return live < 0 ? env : live != 0;
+}
+void iq_cpu_iq1_variant_set(int v, int value) {
+    if (v >= 0 && v < kIq1Variants) live_iq1_variant[v].store(value, std::memory_order_relaxed);
+}
+bool iq_cpu_iq1_variant(int v) {
+    static const bool env[kIq1Variants] = {iq_switch("MAYA_DS4_IQ1_PF", "DS4_IQ1_PF"),
+                                           iq_switch("MAYA_DS4_IQ1X_PF", "DS4_IQ1X_PF")};
+    if (v < 0 || v >= kIq1Variants) return false;
+    const int live = live_iq1_variant[v].load(std::memory_order_relaxed);
+    return live < 0 ? env[v] : live != 0;
 }
 bool iq_cpu_iq2_fast_enabled() {
     static const bool env = iq_switch("MAYA_DS4_IQ2_FAST", "DS4_IQ2_FAST");
@@ -1099,7 +1110,12 @@ inline float mul_exact(float a, float b) {   // a * b rounded on its own (never 
 #define IQ_F16C IQ_AVX2
 #endif
 
-template <int NT>
+// PFD > 0 (MAYA_DS4_IQ1_PF, PFD = 2): each block also prefetches the two lines it spans of the row PFD rows on. The
+// unprefetched kernel meets every row cold: its staging pass waits one DRAM latency a row (the L2 streamer restarts at
+// each 4 KB page, three rows), which is why it falls from 19 ns a block on one thread to 3.1 (3.0 / 14) on 14 with DRAM
+// resident weights, ~17 GB/s of a ~38 GB/s socket. With the prefetch: 2.05 ns at one token (-35 %; one row ahead 2.15,
+// IQ1_FAST's 1.99); nothing at one thread or in cache, nothing from two tokens (compute bound there). E5-2699 v3.
+template <int NT, int PFD = 0>
 IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0,
                             int r1) {
     const bool fa = (g_iq1_fma & 1) != 0, ff = (g_iq1_fma & 2) != 0;
@@ -1128,6 +1144,8 @@ IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
             acc1[t] = 0.0f;
         }
         alignas(32) uint16_t ix[S * 32];
+        [[maybe_unused]] const char* const ahead = (const char*) x + (size_t) PFD * rb;
+        [[maybe_unused]] const bool pf = PFD > 0 && r + PFD < r1;
         for (int i0 = 0; i0 < nb; i0 += S) {
             const int ns = nb - i0 < S ? nb - i0 : S;
             for (int k = 0; k < ns; ++k) {   // (stored: the table loads take them as address registers)
@@ -1142,6 +1160,12 @@ IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
             }
             for (int k = 0; k < ns; ++k) {
                 const int i = i0 + k;
+                if constexpr (PFD > 0) {
+                    if (pf) {
+                        _mm_prefetch(ahead + (size_t) i * sizeof(block_iq1_s), _MM_HINT_T0);
+                        _mm_prefetch(ahead + (size_t) i * sizeof(block_iq1_s) + sizeof(block_iq1_s) - 1, _MM_HINT_T0);
+                    }
+                }
                 const __m128i qh = _mm_loadu_si128((const __m128i*) x[i].qh);
                 const __m128i ls16 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(qh, 11), k14), k1);
                 const __m128i sl16 = _mm_sign_epi16(ls16, _mm_or_si128(qh, k1));
@@ -1242,7 +1266,10 @@ IQ_F16C void iq1x_convert_row(const uint8_t* src, int n, uint8_t* dst) {
     }
 }
 
-template <int NT>
+// PFD > 0 (MAYA_DS4_IQ1X_PF, PFD = 1): as iq1s_rows_avx2's. The recode is DRAM bound already at one token (80 B a block,
+// ~36 GB/s from 8 threads): -2 % there, -3.5 / -4 / -6 % at 2 / 3 / 4 tokens on 14 threads, nothing from 6. Distance
+// 2 / 3 were no better. E5-2699 v3.
+template <int NT, int PFD = 0>
 IQ_F16C void iq1x_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0,
                             int r1) {
     const bool fa = (g_iq1x_fma & 1) != 0, ff = (g_iq1x_fma & 2) != 0;
@@ -1264,7 +1291,15 @@ IQ_F16C void iq1x_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
             accf[t] = _mm256_setzero_ps();
             acc1[t] = 0.0f;
         }
+        [[maybe_unused]] const char* const ahead = (const char*) x + (size_t) PFD * rb;
+        [[maybe_unused]] const bool pf = PFD > 0 && r + PFD < r1;
         for (int i = 0; i < nb; ++i) {
+            if constexpr (PFD > 0) {
+                if (pf) {
+                    _mm_prefetch(ahead + (size_t) i * sizeof(BlockIq1x), _MM_HINT_T0);
+                    _mm_prefetch(ahead + (size_t) i * sizeof(BlockIq1x) + sizeof(BlockIq1x) - 1, _MM_HINT_T0);
+                }
+            }
             const BlockIq1x& b = x[i];
             const __m128i sl16 = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i*) b.sl));
             // Accumulate scaled pairs as int16, then widen once.
@@ -1419,7 +1454,8 @@ IQ_F16C void iq1_fast_rows(const uint8_t* w, size_t rb, int nb, const void* cons
     }
 }
 
-void iq1x_short_rows(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
+template <int PFD>
+void iq1x_short_rows_t(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
     const int nb = n / QK_K;
     for (int t0 = 0; t0 < nt; t0 += 6) {
         const int m = nt - t0 < 6 ? nt - t0 : 6;
@@ -1430,17 +1466,26 @@ void iq1x_short_rows(const uint8_t* w, size_t rb, int n, const void* const* act,
             o[i] = out[t0 + i];
         }
         switch (m) {
-            case 1: iq1x_rows_avx2<1>(w, rb, nb, y, o, r0, r1); break;
-            case 2: iq1x_rows_avx2<2>(w, rb, nb, y, o, r0, r1); break;
-            case 3: iq1x_rows_avx2<3>(w, rb, nb, y, o, r0, r1); break;
-            case 4: iq1x_rows_avx2<4>(w, rb, nb, y, o, r0, r1); break;
-            case 5: iq1x_rows_avx2<5>(w, rb, nb, y, o, r0, r1); break;
-            default: iq1x_rows_avx2<6>(w, rb, nb, y, o, r0, r1); break;
+            case 1: iq1x_rows_avx2<1, PFD>(w, rb, nb, y, o, r0, r1); break;
+            case 2: iq1x_rows_avx2<2, PFD>(w, rb, nb, y, o, r0, r1); break;
+            case 3: iq1x_rows_avx2<3, PFD>(w, rb, nb, y, o, r0, r1); break;
+            case 4: iq1x_rows_avx2<4, PFD>(w, rb, nb, y, o, r0, r1); break;
+            case 5: iq1x_rows_avx2<5, PFD>(w, rb, nb, y, o, r0, r1); break;
+            default: iq1x_rows_avx2<6, PFD>(w, rb, nb, y, o, r0, r1); break;
         }
     }
 }
+void iq1x_short_rows(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
+    iq1x_short_rows_t<0>(w, rb, n, act, nt, out, r0, r1);
+}
 
 void iq1x_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
+    if (iq_cpu_iq1_variant(kIq1xPf)) {
+        if (iq_wide_enabled(nt))
+            return iq_wide_passes<iq1x_rows_avx2<7, 1>, iq1x_rows_avx2<8, 1>, iq1x_short_rows_t<1>>(
+                w, rb, n, act, nt, out, r0, r1);
+        return iq1x_short_rows_t<1>(w, rb, n, act, nt, out, r0, r1);
+    }
     if (iq_wide_enabled(nt))
         return iq_wide_passes<iq1x_rows_avx2<7>, iq1x_rows_avx2<8>, iq1x_short_rows>(
             w, rb, n, act, nt, out, r0, r1);
@@ -1773,7 +1818,8 @@ void iq_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int n
     }
 }
 
-void iq1s_short_rows(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
+template <int PFD>
+void iq1s_short_rows_t(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
     const int nb = n / QK_K;
     for (int t0 = 0; t0 < nt; t0 += 6) {
         const block_q8_K* y[6];
@@ -1784,14 +1830,17 @@ void iq1s_short_rows(const uint8_t* w, size_t rb, int n, const void* const* act,
             o[t] = out[t0 + t];
         }
         switch (c) {
-            case 1: iq1s_rows_avx2<1>(w, rb, nb, y, o, r0, r1); break;
-            case 2: iq1s_rows_avx2<2>(w, rb, nb, y, o, r0, r1); break;
-            case 3: iq1s_rows_avx2<3>(w, rb, nb, y, o, r0, r1); break;
-            case 4: iq1s_rows_avx2<4>(w, rb, nb, y, o, r0, r1); break;
-            case 5: iq1s_rows_avx2<5>(w, rb, nb, y, o, r0, r1); break;
-            default: iq1s_rows_avx2<6>(w, rb, nb, y, o, r0, r1); break;
+            case 1: iq1s_rows_avx2<1, PFD>(w, rb, nb, y, o, r0, r1); break;
+            case 2: iq1s_rows_avx2<2, PFD>(w, rb, nb, y, o, r0, r1); break;
+            case 3: iq1s_rows_avx2<3, PFD>(w, rb, nb, y, o, r0, r1); break;
+            case 4: iq1s_rows_avx2<4, PFD>(w, rb, nb, y, o, r0, r1); break;
+            case 5: iq1s_rows_avx2<5, PFD>(w, rb, nb, y, o, r0, r1); break;
+            default: iq1s_rows_avx2<6, PFD>(w, rb, nb, y, o, r0, r1); break;
         }
     }
+}
+void iq1s_short_rows(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
+    iq1s_short_rows_t<0>(w, rb, n, act, nt, out, r0, r1);
 }
 
 void iq1s_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
@@ -1802,6 +1851,12 @@ void iq1s_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int
             case 3: return iq1_fast_rows<3>(w, rb, n / QK_K, act, out, r0, r1);
             case 4: return iq1_fast_rows<4>(w, rb, n / QK_K, act, out, r0, r1);
         }
+    }
+    if (iq_cpu_iq1_variant(kIq1Pf)) {
+        if (iq_wide_enabled(nt, true))
+            return iq_wide_passes<iq1s_rows_avx2<7, 2>, iq1s_rows_avx2<8, 2>, iq1s_short_rows_t<2>>(
+                w, rb, n, act, nt, out, r0, r1);
+        return iq1s_short_rows_t<2>(w, rb, n, act, nt, out, r0, r1);
     }
     if (iq_wide_enabled(nt, true))
         return iq_wide_passes<iq1s_rows_avx2<7>, iq1s_rows_avx2<8>, iq1s_short_rows>(
@@ -2713,7 +2768,9 @@ bool own_nt(int type, int nt) {
             const char* e = std::getenv("MAYA_IQ1S_MULTI");
             return e != nullptr && std::atoi(e) != 0;
         }();
-        if (!iq1s_multi || nt < 2) return false;
+        // (with MAYA_DS4_IQ1_PF the one-token rows prefetch the next rows and beat ggml-cpu's dot on a Haswell-EP socket,
+        //  2.1 against 4.1 ns a block on 14 threads, 19.6 against 28 on one - so MULTI takes them for nt=1 as well)
+        if (!iq1s_multi || (nt < 2 && !iq_cpu_iq1_variant(kIq1Pf))) return false;
     }
 #if defined(IQ_X86)
     if (!own(type)) return false;
