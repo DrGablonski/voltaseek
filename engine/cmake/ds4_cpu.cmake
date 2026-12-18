@@ -96,11 +96,14 @@ add_test(NAME ds4_lane_distribution COMMAND ds4_lane_distribution_test)
 # live switches (no warm-up, 1 round: the arms must give the same output hashes), and the same seed twice = the same
 # sequence (cmake/ds4_lane_replay_det.cmake); the same under MAYA_FORCE_AVX2
 set(_ds4_replay_args --replay ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/ds4_lane_profile_ci.txt --experts-per-layer 4 --steps 2
-    --threads 2 --parts 1 --recode iq1_lut --recode-mb 200)
+    --threads 2 --parts 1 --recode iq1_lut --recode-pct 50)
 set(_ds4_replay_arms "iq1_lut=0,iq2_fast=0\\;iq1_lut=1,iq2_fast=1")
 # (name, whether the plan picks gate+up roles (any|pos|zero), whether it picks down roles, then --replay args after the common ones)
 function(ds4_gain_replay_test name gu dn)
   string(JOIN " " _x ${ARGN})
+  if(_x MATCHES "--recode iq1_lut")
+    list(APPEND _env MAYA_DS4_IQ1_LUT=1)
+  endif()
   add_test(NAME ${name} COMMAND ${CMAKE_COMMAND} -DBENCH=$<TARGET_FILE:ds4_lane_bench>
            "-DARGS=--replay ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/ds4_lane_profile_ci.txt --experts-per-layer 4 --steps 2 --threads 2 --parts 1 --recode-policy gain --check ${_x}"
            -DGU=${gu} -DDN=${dn} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ds4_lane_replay_gain.cmake)
@@ -119,6 +122,9 @@ foreach(_avx2 0 1)
            "-DARGS=${_ds4_replay_args}" -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ds4_lane_replay_det.cmake)
   set_tests_properties(ds4_lane_replay_check${_sfx} ds4_lane_replay_abba${_sfx} ds4_lane_replay_det${_sfx}
                        PROPERTIES TIMEOUT 120 ENVIRONMENT "${_env}")
+  # Both B paths must see real jobs, including raw down rows outside the recode budget.
+  set_tests_properties(ds4_lane_replay_check${_sfx} ds4_lane_replay_abba${_sfx}
+                       PROPERTIES FAIL_REGULAR_EXPRESSION "jobs arm B: lut=0;jobs arm B: lut=[0-9]+ iq2_fast=0")
   # --recode-policy gain (MAYA_DS4_Q4X_PLAN=gain's plan, src/ds4/ds4_recode_plan.hpp) against the raw control, bit for bit
   # (cmake/ds4_lane_replay_gain.cmake): the built-in table; a table where every role pays (gate+up and down copies, the
   # iq1_lut form); one where only the down copies pay (gate+up stays raw)

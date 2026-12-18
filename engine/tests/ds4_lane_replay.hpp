@@ -497,6 +497,18 @@ struct EntRec {
     double gu_us, dn_us;   // job time summed over threads
 };
 
+struct Exposure {
+    size_t kind[6] = {}, fast[3] = {};
+    std::map<std::string, size_t> raw;
+
+    void print(char arm) const {
+        std::printf("jobs arm %c: lut=%zu iq2_fast=%zu iq2_fast2=%zu iq1x=%zu q4x=%zu q4x16=%zu",
+                    arm, kind[5], fast[1], fast[2], kind[2], kind[1], kind[3] + kind[4]);
+        for (const auto& kv : raw) std::printf(" raw_%s=%zu", kv.first.c_str(), kv.second);
+        std::printf("\n");
+    }
+};
+
 struct Exec {
     const std::vector<Pair>* pairs = nullptr;
     const std::vector<LayerRun>* layers = nullptr;
@@ -534,7 +546,7 @@ struct Exec {
     }
 
     // one cpu_experts_iq call; rc_on: the recode cache's forms where a slot has them (off: raw rows only - the control)
-    void call(const CallPlan& cp, bool rc_on, CallRec& rec, std::vector<EntRec>* er) {
+    void call(const CallPlan& cp, bool rc_on, CallRec& rec, std::vector<EntRec>* er, Exposure& jobs) {
         const LayerRun& lr = (*layers)[(size_t) cp.layer];
         const Pair& pr = (*pairs)[(size_t) lr.pair];
         const gg::IqCpu& fm = pr.fm;
@@ -629,6 +641,18 @@ struct Exec {
             return ei;
         });
         rec.total = now_ms() - c0;
+        // Every band of an entry takes the same dispatch on both nodes. Count on the
+        // caller after timing, with the live switches still fixed for this segment.
+        for (const Ent& en : cp.ents) {
+            if (rc_on && use_gu_kind(pr.gu_kind, en.n) && pr.rc_has_gu[(size_t) en.slot])
+                jobs.kind[pr.gu_kind] += NH * GB;
+            else jobs.raw[lr.p->gu] += NH * GB;
+            if (rc_on && pr.dn_kind && pr.rc_has_dn[(size_t) en.slot])
+                jobs.kind[pr.dn_kind] += NH * DB;
+            else if (const int k = gg::iq_cpu_iq2_down_kernel(pr.td, en.n))
+                jobs.fast[k] += NH * DB;
+            else jobs.raw[lr.p->dn] += NH * DB;
+        }
         if (er != nullptr)
             for (int j = 0; j < ne; ++j)
                 er->push_back({lr.pair, cp.ents[(size_t) j].n, (double) ent_gu[(size_t) j].load() * 1e-3, (double) ent_dn[(size_t) j].load() * 1e-3});
@@ -661,6 +685,7 @@ struct StepRec {
 struct Segment {
     int arm = 0, round = 0, idx = 0;
     uint64_t hash = 0;
+    Exposure jobs;
     std::vector<StepRec> steps;
     std::vector<CallRec> calls;
     std::vector<EntRec> ents;
@@ -1091,7 +1116,7 @@ inline int replay_main(int argc, char** argv) {
             StepRec sr;
             for (const CallPlan& cp : step) {
                 CallRec cr;
-                ex.call(cp, rc_on, cr, keep ? &sg.ents : nullptr);
+                ex.call(cp, rc_on, cr, keep ? &sg.ents : nullptr, sg.jobs);
                 h = ex.hash_out(cp, h);
                 sr.total += cr.total, sr.xq += cr.xq, sr.hq += cr.hq, sr.gu += cr.wall[0], sr.dn += cr.wall[1];
                 sr.ovh += cr.ovh(0) + cr.ovh(1);
@@ -1112,12 +1137,14 @@ inline int replay_main(int argc, char** argv) {
         for (int i = 0; i < gg::iq_cpu_live_count(); ++i) gg::iq_cpu_live_set(gg::iq_cpu_live_name(i), 0);
         const Segment ctl = run_seg(-1, 0, false, false);
         std::printf("check: raw control (all live switches 0, no recoded copy): output hash %016llx\n", (unsigned long long) ctl.hash);
+        ctl.jobs.print('-');
         int bad = 0;
         for (size_t a = 0; a < arm_s.size(); ++a) {
             set_arm((int) a);
             const Segment sg = run_seg((int) a, 0, true, false);
             const bool same = sg.hash == ctl.hash;
             std::printf("check: arm %zu [%s]: output hash %016llx  %s\n", a, arm_s[a].c_str(), (unsigned long long) sg.hash, same ? "bit-identical" : "MISMATCH");
+            sg.jobs.print((char) ('A' + a));
             bad += !same;
         }
         reset_live();
@@ -1148,6 +1175,7 @@ inline int replay_main(int argc, char** argv) {
             Segment& s = segs.back();
             s.idx = (int) segs.size() - 1;
             std::printf("segment %2d round %d arm %c: %.1f ms, outputs %016llx\n", s.idx, r, 'A' + order[i], s.total_ms, (unsigned long long) s.hash);
+            s.jobs.print((char) ('A' + s.arm));
             if (s.hash != segs.front().hash) {
                 std::fprintf(stderr, "replay: the arms' outputs differ (segment %d [%s] vs segment 0 [%s]): not bit-exact - aborting\n", s.idx,
                              arm_s[(size_t) order[i]].c_str(), arm_s[(size_t) segs.front().arm].c_str());

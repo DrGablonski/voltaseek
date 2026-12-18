@@ -434,7 +434,10 @@ replays the same steps, and the arms' output hashes must be bit-identical (exit 
 and compares every arm and the recoded copies with a raw control (all live switches 0, no recoded copy). `--recode iq1x|iq1_lut|none`
 with `--recode-mb` emulates the recode cache (`--recode-policy prof`: the engine's preload, `(heat+1) x 2.5` for iq1x / iq1_lut
 layers, x 1.0 others, greedy to the budget; reported in bytes). Same `--seed` = same sequence (the hash is printed); the
-generator is its own PRNG, not `std::` distributions.
+generator uses its own PRNG. Each layer samples by heat among experts whose last use falls in the drawn reuse bucket.
+An empty bucket falls back to the remaining heat. The summary counts distinct layer/expert pairs and shared pool
+experts per step and overall. Each arm reports row jobs by raw format and recoded or fast kernel so you can check
+which switches actually ran.
 
 Weights are a pool of `--experts-per-layer P` experts per distinct format pair (layers with the same pair share it; the
 default keeps the set near 400 MB, far above L3 so it streams from DRAM; a real expert comes back ~40 layers later, never
