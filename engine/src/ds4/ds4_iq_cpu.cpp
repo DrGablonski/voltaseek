@@ -55,7 +55,7 @@ namespace maya::ds4::gguf {
 
 namespace {
 std::atomic<int> live_iq1_lut{-1}, live_iq2_fast{-1};
-std::atomic<int> live_iq1_variant[kIq1Variants] = {-1, -1};
+std::atomic<int> live_iq1_variant[kIq1Variants] = {-1, -1, -1};
 
 bool iq_switch(const char* primary, const char* alias) {
     const char* v = std::getenv(primary);
@@ -78,7 +78,8 @@ void iq_cpu_iq1_variant_set(int v, int value) {
 }
 bool iq_cpu_iq1_variant(int v) {
     static const bool env[kIq1Variants] = {iq_switch("MAYA_DS4_IQ1_PF", "DS4_IQ1_PF"),
-                                           iq_switch("MAYA_DS4_IQ1X_PF", "DS4_IQ1X_PF")};
+                                           iq_switch("MAYA_DS4_IQ1X_PF", "DS4_IQ1X_PF"),
+                                           iq_switch("MAYA_DS4_IQ1_FAST8", "DS4_IQ1_FAST8")};
     if (v < 0 || v >= kIq1Variants) return false;
     const int live = live_iq1_variant[v].load(std::memory_order_relaxed);
     return live < 0 ? env[v] : live != 0;
@@ -1355,12 +1356,14 @@ bool iq1_fast_enabled() {
 template <int NT>
 IQ_F16C void iq1_fast_rows(const uint8_t* w, size_t rb, int nb, const void* const* act, float* const* out, int r0,
                            int r1) {
+    static_assert(NT >= 1 && NT <= 8, "iq1_fast_rows: 1-8 tokens");
+    constexpr int G = (NT + 3) / 4;   // groups of four tokens: the delta sums of each in one register
     const int fm = g_iq1_fma;
     const bool fa = fm & 1, ff = fm & 2;
     struct alignas(32) Act {
         __m256i q[8][NT];
         __m128i p[NT];
-        alignas(16) float d[4];   // (unused lanes zero-initialized by resize)
+        alignas(16) float d[4 * G];   // (unused lanes zero-initialized by resize)
     };
     thread_local std::vector<Act> buf;
     buf.resize(nb);
@@ -1381,7 +1384,8 @@ IQ_F16C void iq1_fast_rows(const uint8_t* w, size_t rb, int nb, const void* cons
     for (int r = r0; r < r1; ++r) {
         const auto* raw = (const block_iq1_s*) (w + r * rb);
         __m256 acc[NT] = {};
-        __m128 acc1 = _mm_setzero_ps();
+        __m128 acc1[G];
+        for (int g = 0; g < G; ++g) acc1[g] = _mm_setzero_ps();
         alignas(32) uint16_t ix[20 * 32];
         {   // (as in iq1s_rows_avx2, one segment: nb <= 20)
             for (int i = 0; i < nb; ++i) {
@@ -1421,36 +1425,58 @@ IQ_F16C void iq1_fast_rows(const uint8_t* w, size_t rb, int nb, const void* cons
             }
             // Each token's eight signed scales times its eight bsums pairs. The two hadd levels leave one
             // integer sum per token, so the scalar FMAs across blocks can run together without reassociation.
-            __m128i ps[4] = {};
-            for (int t = 0; t < NT; ++t) ps[t] = _mm_madd_epi16(sl, a[i].p[t]);
-            __m128 corr;
-            if constexpr (NT == 1) {
-                const auto p = _mm_add_epi32(ps[0], _mm_shuffle_epi32(ps[0], 0x4e));
-                corr = _mm_cvtepi32_ps(_mm_add_epi32(p, _mm_shuffle_epi32(p, 0xb1)));
-            } else {
-                corr = _mm_cvtepi32_ps(_mm_hadd_epi32(_mm_hadd_epi32(ps[0], ps[1]), _mm_hadd_epi32(ps[2], ps[3])));
-            }
-            const auto d = _mm_mul_ps(_mm_set1_ps(dx), _mm_load_ps(a[i].d));
-            alignas(16) float ds[4];
-            _mm_store_ps(ds, d);
-            if (fa) acc1 = _mm_fmadd_ps(d, corr, acc1);
-            else {
-                alignas(16) float prod[4] = {}, c[4];
-                _mm_store_ps(c, corr);
-                for (int t = 0; t < NT; ++t) prod[t] = mul_exact(ds[t], c[t]);
-                acc1 = _mm_add_ps(acc1, _mm_load_ps(prod));
+            alignas(16) float ds[4 * G];
+            for (int g = 0; g < G; ++g) {
+                __m128i ps[4] = {};
+                for (int t = 0; t < 4 && 4 * g + t < NT; ++t) ps[t] = _mm_madd_epi16(sl, a[i].p[4 * g + t]);
+                __m128 corr;
+                if constexpr (NT == 1) {
+                    const auto p = _mm_add_epi32(ps[0], _mm_shuffle_epi32(ps[0], 0x4e));
+                    corr = _mm_cvtepi32_ps(_mm_add_epi32(p, _mm_shuffle_epi32(p, 0xb1)));
+                } else {
+                    corr = _mm_cvtepi32_ps(_mm_hadd_epi32(_mm_hadd_epi32(ps[0], ps[1]), _mm_hadd_epi32(ps[2], ps[3])));
+                }
+                const auto d = _mm_mul_ps(_mm_set1_ps(dx), _mm_load_ps(a[i].d + 4 * g));
+                _mm_store_ps(ds + 4 * g, d);
+                if (fa) acc1[g] = _mm_fmadd_ps(d, corr, acc1[g]);
+                else {
+                    alignas(16) float prod[4] = {}, c[4];
+                    _mm_store_ps(c, corr);
+                    for (int t = 0; t < 4 && 4 * g + t < NT; ++t) prod[t] = mul_exact(ds[4 * g + t], c[t]);
+                    acc1[g] = _mm_add_ps(acc1[g], _mm_load_ps(prod));
+                }
             }
             for (int t = 0; t < NT; ++t) {
                 const auto dot = _mm256_madd_epi16(sums[t], _mm256_set1_epi16(1));
                 acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(ds[t]), _mm256_cvtepi32_ps(dot), acc[t]);
             }
         }
-        alignas(16) float delta[4];
-        _mm_store_ps(delta, acc1);
+        alignas(16) float delta[4 * G];
+        for (int g = 0; g < G; ++g) _mm_store_ps(delta + 4 * g, acc1[g]);
         for (int t = 0; t < NT; ++t) {
             const float s = hsum_ggml(acc[t]);
             out[t][r - r0] = ff ? std::fma(IQ1S_DELTA, delta[t], s) : s + mul_exact(IQ1S_DELTA, delta[t]);
         }
+    }
+}
+
+// MAYA_DS4_IQ1_FAST8: iq1_fast_rows for 5-16 tokens, in the fewest passes of up to eight tokens (9 -> 5 + 4, 13 -> 7 + 6),
+// n <= 20 blocks. Where IQ1_FAST's four tokens stop the plain rows decode a block's grids once per six or eight tokens
+// but run every token's delta sum and activation reads on their own; packed activations and one delta register per four
+// tokens were 8 / 9 / 9 / 12 % faster at 5 / 6 / 7 / 8 tokens on one core (E5-2699 v3, weights in L2).
+void iq1_fast8_rows(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
+    const int nb = n / QK_K, passes = (nt + 7) / 8;
+    for (int p = 0; p < passes; ++p) {
+        const int c = nt / passes + (p < nt % passes ? 1 : 0);
+        switch (c) {
+            case 4: iq1_fast_rows<4>(w, rb, nb, act, out, r0, r1); break;
+            case 5: iq1_fast_rows<5>(w, rb, nb, act, out, r0, r1); break;
+            case 6: iq1_fast_rows<6>(w, rb, nb, act, out, r0, r1); break;
+            case 7: iq1_fast_rows<7>(w, rb, nb, act, out, r0, r1); break;
+            default: iq1_fast_rows<8>(w, rb, nb, act, out, r0, r1); break;
+        }
+        act += c;
+        out += c;
     }
 }
 
@@ -1852,6 +1878,8 @@ void iq1s_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int
             case 4: return iq1_fast_rows<4>(w, rb, n / QK_K, act, out, r0, r1);
         }
     }
+    if (nt >= 5 && nt <= 16 && n <= 20 * QK_K && iq_cpu_iq1_variant(kIq1Fast8))
+        return iq1_fast8_rows(w, rb, n, act, nt, out, r0, r1);
     if (iq_cpu_iq1_variant(kIq1Pf)) {
         if (iq_wide_enabled(nt, true))
             return iq_wide_passes<iq1s_rows_avx2<7, 2>, iq1s_rows_avx2<8, 2>, iq1s_short_rows_t<2>>(
