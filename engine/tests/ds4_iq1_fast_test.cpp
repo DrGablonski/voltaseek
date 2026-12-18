@@ -1,5 +1,5 @@
-// IQ1_S's rows (DS4_IQ1_FAST off and on) and its 2-bit recode iq1x against the original AVX2 rows and ggml-cpu's dot,
-// bit for bit, 1-8 tokens. Like ds4_iq1_bench, include the kernels to reach both paths in one process. --bench
+// IQ1_S's rows (DS4_IQ1_FAST off and on) and recodes iq1x and iq1_lut against the original AVX2 rows and ggml-cpu's dot,
+// bit for bit, 1-16 tokens. Like ds4_iq1_bench, include the kernels to reach both paths in one process. --bench
 // --threads N streams 32 gate/up or down matrices in the lane's 64-row jobs.
 //   numactl -N0 -m0 ./ds4_iq1_fast_test --bench --threads 18
 #include "../src/ds4/ds4_iq_cpu.cpp"
@@ -16,10 +16,10 @@ struct Rows {
     size_t rb, xb;
     std::vector<uint8_t> raw, rec;
     std::vector<block_q8_K> q;
-    const void* act[8];
+    const void* act[16];
 
     Rows(int n, int rows) : n(n), rows(rows), rb(ggml_row_size(GGML_TYPE_IQ1_S, n)), xb(gg::iq1x_row_bytes(n)),
-                          raw(rb * rows), rec(xb * rows), q(8 * n / QK_K) {
+                          raw(rb * rows), rec(xb * rows), q(16 * n / QK_K) {
         std::mt19937 rng(761 + n);
         for (auto& b : raw) b = (uint8_t) rng();
         std::uniform_real_distribution<float> scale(0.0005f, 0.02f);
@@ -30,7 +30,7 @@ struct Rows {
         gg::iq_cpu_iq1x_convert(raw.data(), rb, rows, n, rec.data());
         std::normal_distribution<float> normal;
         std::vector<float> x(n);
-        for (int t = 0; t < 8; ++t) {
+        for (int t = 0; t < 16; ++t) {
             for (float& v : x) v = normal(rng) * (rng() % 64 ? 1.f : 20.f);
             auto* p = q.data() + t * (n / QK_K);
             ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float(x.data(), p, n);
@@ -42,14 +42,21 @@ struct Rows {
         constexpr int r0 = 3;
         const int r1 = rows - 2;
         const auto dot = ggml_get_type_traits_cpu(GGML_TYPE_IQ1_S)->vec_dot;
-        for (int nt = 1; nt <= 8; ++nt) {
-            std::vector<float> ref(rows * 8, -7.f), old = ref, got = ref;
-            float *op[8], *gp[8];
+        std::vector<uint8_t> lut(gg::iq_cpu_iq1_lut_row_bytes(n) * ((rows + 15) / 16 * 16));
+        gg::iq_cpu_iq1_lut_convert(raw.data(), rb, rows, n, lut.data());
+        for (int nt = 1; nt <= 16; ++nt) {
+            std::vector<float> ref(rows * 16, -7.f), old = ref, got = ref;
+            float *op[16], *gp[16];
             for (int t = 0; t < nt; ++t) {
                 op[t] = old.data() + t * rows + r0;
                 gp[t] = got.data() + t * rows + r0;
                 for (int r = r0; r < r1; ++r)
                     dot(n, &ref[t * rows + r], 0, raw.data() + r * rb, 0, act[t], 0, 1);
+            }
+            gg::iq1_lut_rows(lut.data(), nullptr, n, act, nt, gp, nullptr, r0, r1);
+            if (std::memcmp(ref.data(), got.data(), got.size() * sizeof(float))) {
+                std::fprintf(stderr, "iq1_lut mismatch n=%d nt=%d\n", n, nt);
+                return false;
             }
             for (bool x : {false, true}) {
                 std::fill(old.begin(), old.end(), -7.f);
@@ -64,6 +71,22 @@ struct Rows {
                 }
             }
         }
+        // Both matrices, non-tile-aligned range, clipped and unclipped epilogues.
+        gg::IqCpu f{};
+        f.n_embd = n;
+        std::vector<float> a(16 * rows, -7.f), b = a;
+        float *ap[16], *bp[16];
+        for (int t = 0; t < 16; ++t) {
+            ap[t] = a.data() + t * rows;
+            bp[t] = b.data() + t * rows;
+        }
+        for (float limit : {0.f, 1.f}) {
+            // Different gate/up inputs. The up matrix starts one tile later.
+            gg::iq_cpu_iq1x_gate_up(f, rec.data(), rec.data() + 16 * xb, act, 16, ap, r0, r1 - 16, limit);
+            gg::iq_cpu_iq1_lut_gate_up(f, lut.data(), lut.data() + 16 * gg::iq_cpu_iq1_lut_row_bytes(n),
+                                       act, 16, bp, r0, r1 - 16, limit);
+            if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float))) return false;
+        }
         return true;
     }
 
@@ -72,15 +95,24 @@ struct Rows {
         constexpr int job = 64;
         std::vector<float> y(4 * rows);
         maya::ds4::Pool pool(threads - 1, pin, 20000);
-        for (bool x : {false, true}) {
+        const bool lut_on = gg::iq_cpu_iq1_lut_enabled() && n == 5120;
+        std::vector<uint8_t> lut;
+        if (lut_on) {
+            lut.resize(gg::iq_cpu_iq1_lut_row_bytes(n) * rows);
+            gg::iq_cpu_iq1_lut_convert(raw.data(), rb, rows, n, lut.data());
+        }
+        for (int kind = 0; kind < (lut_on ? 3 : 2); ++kind) {
+            const bool x = kind == 1;
             const auto fn = x ? gg::iq1x_rows_n : gg::iq1s_rows_n;
-            const auto& w = x ? rec : raw;
+            const auto& w = kind == 2 ? lut : x ? rec : raw;
             for (int nt = 1; nt <= 4; ++nt) {
                 auto pass = [&] {
                     pool.run(rows / job, [&](int j) {
                         float* out[4];
                         for (int t = 0; t < nt; ++t) out[t] = y.data() + t * rows + j * job;
-                        fn(w.data(), x ? xb : rb, n, act, nt, out, j * job, (j + 1) * job);
+                        if (kind == 2)
+                            gg::iq1_lut_rows(w.data(), nullptr, n, act, nt, out, nullptr, j * job, (j + 1) * job);
+                        else fn(w.data(), x ? xb : rb, n, act, nt, out, j * job, (j + 1) * job);
                     });
                 };
                 pass();
@@ -93,8 +125,8 @@ struct Rows {
                 std::sort(times, times + 5);
                 const double blocks = rows * (n / QK_K);
                 std::printf("%s k=%d nt=%d threads=%d min/median %.3f/%.3f ns/block %.3f/%.3f GB/s (weight bytes)\n",
-                            x ? "iq1x" : "iq1_s", n, nt, threads, 1e9 * times[0] / blocks, 1e9 * times[2] / blocks,
-                            w.size() * 1e-9 / times[4], w.size() * 1e-9 / times[2]);
+                            kind == 2 ? "iq1_lut" : x ? "iq1x" : "iq1_s", n, nt, threads, 1e9 * times[0] / blocks, 1e9 * times[2] / blocks,
+                            w.size() * 1e-9 / times[0], w.size() * 1e-9 / times[2]);
             }
         }
     }
@@ -105,15 +137,22 @@ struct Rows {
 int main(int argc, char** argv) {
     if (!gg::isa().f16c) return 77;
     ggml_cpu_init();
+    const bool lut = gg::iq_cpu_iq1_lut_enabled(), fast = gg::iq_cpu_iq2_fast_enabled();
+    gg::iq_cpu_switches(1, 0);
+    if (!gg::iq_cpu_iq1_lut_enabled() || gg::iq_cpu_iq2_fast_enabled()) return 1;
+    gg::iq_cpu_switches(0, 1);
+    if (gg::iq_cpu_iq1_lut_enabled() || !gg::iq_cpu_iq2_fast_enabled()) return 1;
+    gg::iq_cpu_switches(-1, -1);
+    if (lut != gg::iq_cpu_iq1_lut_enabled() || fast != gg::iq_cpu_iq2_fast_enabled()) return 1;
     for (int m : {3, 0, 1, 2}) {
         gg::g_iq1_fma = m;
         if (gg::own_check(GGML_TYPE_IQ1_S)) break;
         gg::g_iq1_fma = -1;
     }
-    if (gg::g_iq1_fma < 0 || !gg::iq1x_check()) return 1;
+    if (gg::g_iq1_fma < 0 || !gg::iq_cpu_iq1_lut_ok(GGML_TYPE_IQ1_S)) return 1;
     for (int n : {256, 2304, 5120, 5376})
         if (!Rows(n, 72).check()) return 1;
-    std::puts("IQ1_S and iq1x: bit-exact (1-8 tokens)");
+    std::puts("IQ1_S, iq1x and iq1_lut: bit-exact (1-16 tokens)");
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
         int threads = 1;
         if (argc == 4 && std::strcmp(argv[2], "--threads") == 0) threads = std::atoi(argv[3]);

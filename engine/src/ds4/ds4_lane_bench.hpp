@@ -8,7 +8,7 @@
 
 namespace ds4_lane_bench {
 struct Request {
-    bool pair = false;
+    bool pair = false, cpu = false, lut = false, fast = false;
     int min_rows = 0, tokens = 0;
     float confidence = 0;
     std::vector<int> ids;
@@ -20,7 +20,17 @@ inline bool parse(const std::string& line, int slots, int vocab, int context, Re
     std::istringstream input(line);
     std::string verb, ids, extra;
     r = {};
-    if (!(input >> verb >> r.min_rows >> r.tokens >> r.confidence >> ids) || input >> extra) return false;
+    if (!(input >> verb)) return false;
+    if (verb == "CPU") {
+        std::string lut, fast;
+        if (!(input >> lut >> fast) || input >> extra ||
+            (lut != "0" && lut != "1") || (fast != "0" && fast != "1")) return false;
+        r.cpu = true;
+        r.lut = lut == "1";
+        r.fast = fast == "1";
+        return true;
+    }
+    if (!(input >> r.min_rows >> r.tokens >> r.confidence >> ids) || input >> extra) return false;
     r.pair = verb == "PAIR";
     if (r.pair ? slots != 2 || r.confidence != 0 : verb != "SOLO") return false;
     if (r.min_rows < 0 || r.min_rows == 1 || r.min_rows > 16 || r.tokens < 2 ||

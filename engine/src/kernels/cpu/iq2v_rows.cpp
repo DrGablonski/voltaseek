@@ -32,6 +32,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #include <immintrin.h>
 
@@ -150,6 +151,7 @@ constexpr Tabs kT{};
 #define IQ2A_VNNI 1
 #include "iq2v_avx2.inc"
 #endif
+#include "iq2v_down.inc"
 #endif
 
 // ---- the AVX-512 form (3)
@@ -339,6 +341,14 @@ void rows(int v, const uint8_t* w, size_t rb, int n, const void* const* act, int
             case 5: pass<5>(v, w, rb, nb, y, o, r0, r1); break;
             default: pass<6>(v, w, rb, nb, y, o, r0, r1); break;
         }
+    }
+}
+
+void fast_down(int type, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out,
+               int r0, int r1) {
+    for (int t = 0; t < nt; t += 4) {
+        const auto fn = nt - t >= 4 ? down::run<4> : nt - t == 3 ? down::run<3> : nt - t == 2 ? down::run<2> : down::run<1>;
+        fn(type, w, rb, n / QK_K, act + t, out + t, r0, r1);
     }
 }
 

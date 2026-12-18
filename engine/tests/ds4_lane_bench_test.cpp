@@ -10,6 +10,9 @@ int main() {
     auto ok = [&](const char* line, int slots = 1) {
         return ds4_lane_bench::parse(line, slots, 100, 256, r);
     };
+    assert(ok("CPU 1 0") && r.cpu && r.lut && !r.fast);
+    assert(ok("CPU 0 1") && r.cpu && !r.lut && r.fast);
+    assert(!ok("CPU 0") && !ok("CPU 2 0") && !ok("CPU 1 1 extra"));
     assert(ok("SOLO 0 2 -1 0,99"));
     assert(!r.pair && r.ids.size() == 2 && r.ids.back() == 99);
     assert(ok("SOLO 16 239 0.30 1", 2));

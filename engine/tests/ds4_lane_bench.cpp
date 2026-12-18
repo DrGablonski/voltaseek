@@ -60,7 +60,10 @@ struct Fmt {
 struct Experts {
     Fmt f;
     int n = 0;
-    std::vector<uint8_t> mem;
+    std::vector<uint8_t> mem, lut;
+    const uint8_t* packed(int e, int r) const {
+        return lut.data() + (size_t) (2 * e + r) * FF * gg::iq_cpu_iq1_lut_row_bytes(E);
+    }
     const uint8_t* mat(int e, int r) const {
         const size_t g = (size_t) FF * f.gr;
         return mem.data() + (size_t) e * f.blob + (r == 0 ? 0 : r == 1 ? g : 2 * g);
@@ -101,7 +104,7 @@ struct Lane {
     Pool* pool = nullptr;
     std::vector<uint8_t> xq, hq;
     std::vector<float> h, y;
-    void call(const Experts& X, int e0, int n, const float* x) {
+    void call(const Experts& X, int e0, int n, const float* x, bool raw = false) {
         const int GB = (FF + RB - 1) / RB, DB = (E + RB - 1) / RB;
         const Fmt& f = X.f;
         const bool mx = f.tg == 0;
@@ -143,7 +146,10 @@ struct Lane {
             const int e = (e0 + j / GB) % X.n, s = j / GB, r0 = (j % GB) * RB, r1 = std::min(FF, r0 + RB);
             const void* ap[1] = {xq.data()};
             float* hp[1] = {h.data() + (size_t) s * FF};
-            gg::iq_cpu_gate_up(f.iq, X.mat(e, 0), X.mat(e, 1), ap, 1, hp, r0, r1, kLim);
+            if (raw || X.lut.empty())
+                gg::iq_cpu_gate_up(f.iq, X.mat(e, 0), X.mat(e, 1), ap, 1, hp, r0, r1, kLim);
+            else
+                gg::iq_cpu_iq1_lut_gate_up(f.iq, X.packed(e, 0), X.packed(e, 1), ap, 1, hp, r0, r1, kLim);
         };
         pool->run(n * GB, gu);
         for (int s = 0; s < n; ++s) gg::iq_cpu_quant(f.iq.d_act, h.data() + (size_t) s * FF, FF, hq.data() + (size_t) s * E * 4);
@@ -162,6 +168,18 @@ struct Lane {
 // dequantize_row_* weights - the largest difference relative to the largest output; a CPU-only test (no GPU)
 bool check_fmt(Lane& ln, const Experts& X, const float* x) {
     ln.call(X, 0, 1, x);
+    const bool experimental = !X.lut.empty() || X.f.name.find("_down") != std::string::npos;
+    if (experimental) {
+        Lane control;
+        control.pool = ln.pool;
+        gg::iq_cpu_switches(0, 0);
+        control.call(X, 0, 1, x, true);
+        gg::iq_cpu_switches(-1, -1);
+        const bool same = !std::memcmp(ln.h.data(), control.h.data(), FF * sizeof(float)) &&
+                          !std::memcmp(ln.y.data(), control.y.data(), E * sizeof(float));
+        std::printf("check %s: gate/up and down vs raw control %s\n", X.f.name.c_str(), same ? "bit-identical" : "FAIL");
+        if (!same) return false;
+    }
     auto q8k = [](const uint8_t* q, int k) {
         std::vector<double> v((size_t) k);
         for (int b = 0; b < k / 256; ++b) {
@@ -199,6 +217,7 @@ bool check_fmt(Lane& ln, const Experts& X, const float* x) {
     std::printf("check %s (%s / %s): CPU lane vs the double reference: gate/up %.2e, down %.2e of the largest  %s\n",
                 X.f.name.c_str(), ggml_type_name((ggml_type) X.f.tg), ggml_type_name((ggml_type) X.f.td), he, ye,
                 ok ? "ok" : "FAIL");
+    if (experimental) return ok;
     namespace kc = maya::kernels::cpu;   // (bit for bit vs ggml-cpu's dot: rows_match_ggml, else ggml's dot is used)
     std::printf("check %s: own rows bit-identical to ggml's dot: one token %s, several tokens %s\n", X.f.name.c_str(),
                 kc::native_rows1_exact(X.f.tg) ? "yes" : "no (ggml's dot)",
@@ -269,13 +288,22 @@ int main(int argc, char** argv) {
             X.f.gr = (size_t) E / 32 * 17;
             X.f.dr = (size_t) FF / 32 * 17;
         } else {
-            const int tg = fn == "iq2_xxs" ? 16 : fn == "iq2_s" ? 22 : fn == "iq3_xxs" ? 18 : fn == "iq3_s" ? 21
+            const bool lut = fn == "iq1_lut";
+            const int dn = fn == "iq2_xxs_down" ? 16 : fn == "iq2_xs_down" ? 17 : fn == "iq2_s_down" ? 22 : 0;
+            const int tg = lut || dn ? 19 : fn == "iq2_xxs" ? 16 : fn == "iq2_s" ? 22 : fn == "iq3_xxs" ? 18 : fn == "iq3_s" ? 21
                            : fn == "iq1_s" ? 19 : fn == "iq1_m" ? 29 : fn == "iq2_xs" ? 17 : -1;
-            const int td = fn == "iq2_xxs" ? 18 : fn == "iq2_s" ? 21 : fn == "iq3_xxs" ? 21 : fn == "iq3_s" ? 21
+            const int td = lut ? 29 : dn ? dn : fn == "iq2_xxs" ? 18 : fn == "iq2_s" ? 21 : fn == "iq3_xxs" ? 21 : fn == "iq3_s" ? 21
                            : fn == "iq1_s" ? 29 : fn == "iq1_m" ? 29 : fn == "iq2_xs" ? 17 : -1;   // (IQ1: an IQ1_M down)
             std::string err;
             if (tg < 0 || !gg::iq_cpu_fmt(tg, td, E, FF, X.f.iq, err)) {
                 std::printf("%s: not run (%s)\n", fn.c_str(), tg < 0 ? "unknown format" : err.c_str());
+                if (lut || dn) ++failed;
+                continue;
+            }
+            if ((lut && !gg::iq_cpu_iq1_lut_ok(tg)) ||
+                (dn && gg::iq_cpu_iq2_fast_enabled() && !gg::iq_cpu_iq2_fast_ok(dn))) {
+                std::fprintf(stderr, "%s: AVX2 kernel unavailable or bit check failed\n", fn.c_str());
+                ++failed;
                 continue;
             }
             X.f.tg = tg;
@@ -285,6 +313,12 @@ int main(int argc, char** argv) {
         }
         X.f.blob = 2 * (size_t) FF * X.f.gr + (size_t) E * X.f.dr;
         fill(X, 1234);
+        if (fn == "iq1_lut") {
+            X.lut.resize(2 * (size_t) X.n * FF * gg::iq_cpu_iq1_lut_row_bytes(E));
+            for (int e = 0; e < X.n; ++e)
+                for (int r = 0; r < 2; ++r)
+                    gg::iq_cpu_iq1_lut_convert(X.mat(e, r), X.f.gr, FF, E, const_cast<uint8_t*>(X.packed(e, r)));
+        }
         Lane ln;
         ln.pool = &pool;
         if (check) {

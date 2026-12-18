@@ -53,6 +53,31 @@
 
 namespace maya::ds4::gguf {
 
+namespace {
+std::atomic<int> live_iq1_lut{-1}, live_iq2_fast{-1};
+
+bool iq_switch(const char* primary, const char* alias) {
+    const char* v = std::getenv(primary);
+    if (!v) v = std::getenv(alias);
+    return v && std::atoi(v) == 1;
+}
+}  // namespace
+
+void iq_cpu_switches(int lut, int fast) {
+    live_iq1_lut.store(lut, std::memory_order_relaxed);
+    live_iq2_fast.store(fast, std::memory_order_relaxed);
+}
+bool iq_cpu_iq1_lut_enabled() {
+    static const bool env = iq_switch("MAYA_DS4_IQ1_LUT", "DS4_IQ1_LUT");
+    const int live = live_iq1_lut.load(std::memory_order_relaxed);
+    return live < 0 ? env : live != 0;
+}
+bool iq_cpu_iq2_fast_enabled() {
+    static const bool env = iq_switch("MAYA_DS4_IQ2_FAST", "DS4_IQ2_FAST");
+    const int live = live_iq2_fast.load(std::memory_order_relaxed);
+    return live < 0 ? env : live != 0;
+}
+
 #if defined(MAYA_NATIVE_EXPERTS)
 namespace kc = maya::kernels::cpu;
 namespace {
@@ -1169,6 +1194,8 @@ static_assert(sizeof(BlockIq1x) == 80, "BlockIq1x size");
 size_t iq1x_row_bytes(int n) { return (size_t) (n / QK_K) * sizeof(BlockIq1x); }
 
 int g_iq1x_fma = 3;
+
+#include "ds4_iq1_lut.inc"
 
 // Build the 2-bit codes for an entire group of eight weights once. Each byte
 // in the IQ1_S grid is -1, 0 or +1. Both nonzero values have bit 0 set,
@@ -3064,9 +3091,31 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
                              limit > 0.0f ? limit : std::numeric_limits<float>::infinity());
 }
 
+bool iq_cpu_iq2_fast_ok(int type) {
+#if defined(IQ_X86)
+    if (!isa().avx2) return false;
+    const auto check = [](int ty) {
+        for (int nt : {1, 2, 3, 4, 7, 16})
+            if (!iq1v_check_exact(ty, [ty](const uint8_t* w, size_t rb, int n, const void* const* ap, int count,
+                                           float* const* op, int r0, int r1) {
+                    kc::iq2v::fast_down(ty, w, rb, n, ap, count, op, r0, r1);
+                }, nt)) return false;
+        return true;
+    };
+    if (type == GGML_TYPE_IQ2_XXS) { static const bool ok = check(GGML_TYPE_IQ2_XXS); return ok; }
+    if (type == GGML_TYPE_IQ2_XS) { static const bool ok = check(GGML_TYPE_IQ2_XS); return ok; }
+    if (type == GGML_TYPE_IQ2_S) { static const bool ok = check(GGML_TYPE_IQ2_S); return ok; }
+#else
+    (void) type;
+#endif
+    return false;
+}
+
 void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
 #if defined(IQ_X86)
     if (r1 > r0 && nt > 0) {
+        if (nt <= 16 && iq_cpu_iq2_fast_enabled() && iq_cpu_iq2_fast_ok(f.td))
+            return kc::iq2v::fast_down(f.td, down, f.d_row, f.n_ff, hq, nt, out, r0, r1);
         if (f.td == GGML_TYPE_IQ1_M && fast_iq1m_cfg().ok) {
             kc::iq1v::iq1m_down(down, f.d_row, f.n_ff, hq, nt, out, r0, r1, fast_iq1m_cfg().fma != 0);
             return;
@@ -3320,7 +3369,40 @@ void iq_cpu_iq1x_convert(const uint8_t* src, size_t src_row, int rows, int n, ui
 #endif
 }
 
-void iq_cpu_iq1x_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
+bool iq_cpu_iq1_lut_ok(int type) {
+#if defined(IQ_X86)
+    if (!iq_cpu_iq1x_ok(type)) return false;   // same FMA choices
+    static const bool ok = iq1v_check_exact(GGML_TYPE_IQ1_S,
+        [](const uint8_t* w, size_t rb, int n, const void* const* ap, int nt, float* const* op, int r0, int r1) {
+            std::vector<uint8_t> rec((size_t) ((r1 + 15) / 16) * iq_cpu_iq1_lut_row_bytes(n) * 16);
+            iq1_lut_convert(w, rb, r1, n / QK_K, rec.data());
+            iq1_lut_rows(rec.data(), nullptr, n, ap, nt, op, nullptr, r0, r1);
+        }, 4);
+    return ok;
+#else
+    (void) type;
+    return false;
+#endif
+}
+
+size_t iq_cpu_iq1_lut_row_bytes(int n) {
+#if defined(IQ_X86)
+    return (size_t) (n / QK_K) * sizeof(Iq1LutTile) / 16;
+#else
+    (void) n;
+    return 0;
+#endif
+}
+
+void iq_cpu_iq1_lut_convert(const uint8_t* src, size_t src_row, int rows, int n, uint8_t* dst) {
+#if defined(IQ_X86)
+    iq1_lut_convert(src, src_row, rows, n / QK_K, dst);
+#else
+    (void) src, (void) src_row, (void) rows, (void) n, (void) dst;
+#endif
+}
+
+static void iq1_recode_gate_up(bool lut, const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
                          float* const* ff, int r0, int r1, float limit) {
 #if defined(IQ_X86)
     if (r1 <= r0) return;
@@ -3335,8 +3417,12 @@ void iq_cpu_iq1x_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up,
         go[(size_t) t] = buf.data() + (size_t) t * nr;
         uo[(size_t) t] = buf.data() + (size_t) (nt + t) * nr;
     }
-    iq1x_rows_n(gate, rb, f.n_embd, act, nt, go.data(), r0, r1);
-    iq1x_rows_n(up, rb, f.n_embd, act, nt, uo.data(), r0, r1);
+    if (lut) {
+        iq1_lut_rows(gate, up, f.n_embd, act, nt, go.data(), uo.data(), r0, r1);
+    } else {
+        iq1x_rows_n(gate, rb, f.n_embd, act, nt, go.data(), r0, r1);
+        iq1x_rows_n(up, rb, f.n_embd, act, nt, uo.data(), r0, r1);
+    }
     for (int t = 0; t < nt; ++t)
         for (int r = 0; r < nr; ++r) {
             float g = go[(size_t) t][r], u = uo[(size_t) t][r];
@@ -3347,8 +3433,18 @@ void iq_cpu_iq1x_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up,
             ff[t][r0 + r] = (g / (1.f + std::exp(-g))) * u;
         }
 #else
-    (void) f, (void) gate, (void) up, (void) act, (void) nt, (void) ff, (void) r0, (void) r1, (void) limit;
+    (void) lut, (void) f, (void) gate, (void) up, (void) act, (void) nt, (void) ff, (void) r0, (void) r1, (void) limit;
 #endif
+}
+
+void iq_cpu_iq1x_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
+                         float* const* ff, int r0, int r1, float limit) {
+    iq1_recode_gate_up(false, f, gate, up, act, nt, ff, r0, r1, limit);
+}
+
+void iq_cpu_iq1_lut_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
+                           float* const* ff, int r0, int r1, float limit) {
+    iq1_recode_gate_up(true, f, gate, up, act, nt, ff, r0, r1, limit);
 }
 
 void iq_cpu_iq1x_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0,
@@ -3438,6 +3534,12 @@ void iq_cpu_q4x16_convert(int, const uint8_t*, size_t, int, int, uint8_t*) {}
 void iq_cpu_q4x16_gate_up(const IqCpu&, const uint8_t*, const uint8_t*, const void* const*, int, float* const*, int,
                           int, float) {}
 void iq_cpu_q4x16_down(const IqCpu&, const uint8_t*, const void* const*, int, float* const*, int, int) {}
+bool iq_cpu_iq2_fast_ok(int) { return false; }
+bool iq_cpu_iq1_lut_ok(int) { return false; }
+size_t iq_cpu_iq1_lut_row_bytes(int) { return 0; }
+void iq_cpu_iq1_lut_convert(const uint8_t*, size_t, int, int, uint8_t*) {}
+void iq_cpu_iq1_lut_gate_up(const IqCpu&, const uint8_t*, const uint8_t*, const void* const*, int, float* const*, int, int,
+                            float) {}
 bool iq_cpu_iq1x_ok(int) { return false; }
 size_t iq_cpu_iq1x_row_bytes(int) { return 0; }
 void iq_cpu_iq1x_convert(const uint8_t*, size_t, int, int, uint8_t*) {}

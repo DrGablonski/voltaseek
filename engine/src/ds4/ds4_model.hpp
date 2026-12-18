@@ -126,6 +126,7 @@ struct Stats {
     int64_t lane_pipe_pairs = 0;   // completed two-conversation windows using DS4_LANE_PIPE
     int64_t experts = 0, cpu_experts = 0;   // routed experts run, and how many of them on the CPU lane
     int64_t lane_rows = 0, lane_rc_gu = 0, lane_rc_dn = 0;   // IQ lane rows (entry x tokens); of them on a recoded gate/up, down
+    int64_t lane_lut_rows = 0, lane_fast_rows = 0;   // IQ1 LUT gate/up and raw IQ2 fast down, part 0
     int64_t draft_experts = 0, draft_cpu = 0;   // ... of them the DSpark blocks', and theirs on the CPU lane
     int64_t stream_experts = 0;             // ... and how many of the others streamed to the GPU (the PCIe lane)
     int64_t helper_experts = 0;             // ... and how many of the others the helper GPU computed (DS4_HELPER)
@@ -267,6 +268,7 @@ public:
     bool lane_pipe_check(std::string& err);
     /// Test protocol only, between requests. Zero disables splitting.
     void lane_bench_mode(int min_rows);
+    bool lane_bench_cpu(bool lut, bool fast);
     /// The DSpark drafter's blocks (the pack's mtp.* tensors) are loaded: false for a pack without them or --dspark none
     bool has_drafter() const;
     /// The last draft()'s drafts were drawn from the drafter's distribution (DS4_DSPARK_SAMPLE=1), not its argmax

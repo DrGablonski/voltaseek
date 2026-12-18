@@ -28,12 +28,27 @@ def drive(proc, prompts, commands):
         raise RuntimeError("missing READY from --lane-bench")
     emit(event="ready", **fields(ready))
     reference = {}
+    cpu = {}
     failed = False
     for line in commands:
         line = line.strip()
         if line == "QUIT":
             break
         if not line or line.startswith("#"):
+            continue
+        if line.split()[0] == "CPU":
+            args = line.split()[1:]
+            if len(args) != 2 or any(x not in ("0", "1") for x in args):
+                emit(event="error", reason="expected CPU iq1_lut iq2_fast (0/1)")
+                return 1
+            proc.stdin.write(line + "\n")
+            proc.stdin.flush()
+            reply = receive(proc)
+            cpu = dict(iq1_lut=args[0], iq2_fast=args[1])
+            if not reply.startswith("CPU ") or fields(reply) != cpu:
+                emit(event="error", reason=reply)
+                return 1
+            emit(event="CPU", **cpu)
             continue
         try:
             verb, index, length, confidence, modes = line.split()
@@ -70,7 +85,7 @@ def drive(proc, prompts, commands):
                     splits = int(counters["solo_splits"]) + int(counters["pair_splits"])
                     failed |= not same or (mode == 0 and splits != 0)
                     emit(event=verb, prompt_id=index, limit=length, confidence=confidence,
-                         same=same, details=details, **counters, **metrics)
+                         same=same, details=details, **cpu, **counters, **metrics)
                     break
                 else:
                     details.append(result)

@@ -26,7 +26,7 @@ DEFAULT_BW = {   # GB/s a socket (see the docstring)
     "iq1_s": 17.0, "iq2_xxs": 28.0, "iq2_xs": 30.0, "iq2_s": 36.0,
     "iq1x": 30.0, "q4x": 44.0, "q4x16": 45.0,
 }
-KIND = {0: None, 1: "q4x", 2: "iq1x", 3: "q4x16", 4: "q4x16"}
+KIND = {0: None, 1: "q4x", 2: "iq1x", 3: "q4x16", 4: "q4x16", 5: "iq1_lut"}
 
 
 @dataclass

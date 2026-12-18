@@ -26,6 +26,21 @@ class DriverTest(unittest.TestCase):
         self.assertFalse(rows[2]["same"])
         self.assertNotIn("IDS", str(rows))
 
+    def test_cpu(self):
+        status, sent, rows = self.run_script(
+            "CPU 0 1\nSOLO 1 4 0 0\nCPU 1 0\nSOLO 1 4 0 0",
+            "CPU iq1_lut=0 iq2_fast=1\nSOLO tps=10\nIDS 42 17\nDONE min_rows=0 solo_splits=0 pair_splits=0\n"
+            "CPU iq1_lut=1 iq2_fast=0\nSOLO tps=12\nIDS 42 18\nDONE min_rows=0 solo_splits=0 pair_splits=0\n")
+        self.assertEqual(status, 1)
+        self.assertIn("CPU 1 0\n", sent)
+        self.assertEqual(rows[2]["iq2_fast"], "1")
+        self.assertEqual(rows[4]["iq1_lut"], "1")
+        self.assertFalse(rows[4]["same"])
+        for reply in ("ERROR unavailable", "CPU iq1_lut=0 iq2_fast=1"):
+            status, sent, _ = self.run_script("CPU 1 0\nSOLO 1 4 0 0", reply + "\n")
+            self.assertEqual(status, 1)
+            self.assertEqual(sent, "CPU 1 0\n")
+
     def test_pair(self):
         status, _, rows = self.run_script(
             "PAIR 2 4 0 3",
