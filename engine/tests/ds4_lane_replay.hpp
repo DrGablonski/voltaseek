@@ -474,7 +474,7 @@ struct Lane {
 // ---- timing: per thread busy time (per job: two clock reads) ----
 inline int my_slot() {
     static std::atomic<int> next{0};
-    static thread_local int s = next.fetch_add(1) % 128;
+    static thread_local int s = next.fetch_add(1);
     return s;
 }
 struct alignas(64) Busy {
@@ -631,9 +631,12 @@ struct Exec {
     uint64_t hash_out(const CallPlan& cp, uint64_t h) const {
         int sl = 0;
         for (const Ent& en : cp.ents) sl += en.n;
-        const uint64_t* w = (const uint64_t*) yd.data();
         const size_t n = (size_t) sl * E / 2;
-        for (size_t i = 0; i < n; ++i) h = (h ^ w[i]) * 0x9E3779B97F4A7C15ull, h ^= h >> 29;
+        for (size_t i = 0; i < n; ++i) {
+            uint64_t word;
+            std::memcpy(&word, yd.data() + 2 * i, sizeof word);
+            h = (h ^ word) * 0x9E3779B97F4A7C15ull, h ^= h >> 29;
+        }
         return h;
     }
 };
@@ -804,6 +807,10 @@ inline int replay_main(int argc, char** argv) {
     std::vector<int> cpus0 = physical_cpus(NH > 1 ? 0 : -1);
     std::vector<int> cpus1 = NH > 1 ? physical_cpus(1) : std::vector<int>{};
     if (threads <= 0) threads = (int) (cpus0.size() + cpus1.size());
+    if (threads > 128) {
+        std::fprintf(stderr, "replay: at most 128 threads supported for busy time accounting\n");
+        return 2;
+    }
     const int per_node = std::max(1, threads / NH);
     if (NH == 1 && (int) cpus0.size() < per_node) {   // (fewer physical cores than threads asked, a CI runner: any allowed CPU)
         std::fprintf(stderr, "replay: only %zu physical cores allowed for %d threads: using the allowed logical CPUs\n", cpus0.size(), per_node);
@@ -886,9 +893,10 @@ inline int replay_main(int argc, char** argv) {
             for (size_t i = 0; i < lr.p->K.size(); ++i) ks += (double) lr.p->K[i] * (double) (i + 1 + (i == 16 ? 1 : 0)), kn += (double) lr.p->K[i];
             for (uint64_t v : lr.p->H) hs += (double) v;
             const double ent_step = kn > 0.0 ? (double) lr.p->calls / (double) prof.steps * ks / kn : 0.0;
-            double ew[rp::kMaxNt] = {};
+            double groups = 0.0, ew[rp::kMaxNt] = {};
             for (size_t i = 0; i < lr.p->G.size(); ++i) {
                 const double v = (double) lr.p->G[i];
+                groups += v;
                 const int n = (int) i + 1;
                 if (n <= rp::kMaxNt) ew[n - 1] += v;
                 else if (n <= 16) ew[rp::kMaxNt - 1] += v, ew[n - rp::kMaxNt - 1] += v;
@@ -896,10 +904,12 @@ inline int replay_main(int argc, char** argv) {
             }
             double es = 0.0;
             for (double v : ew) es += v;
+            // K counts groups, while the histogram and the gain table count split entries.
+            const double split_step = groups > 0.0 ? ent_step * es / groups : ent_step;
             for (size_t r = 0; r < lr.p->H.size() && hs > 0.0; ++r) {
                 Pair& pr = pairs[(size_t) lr.pair];
                 const size_t sl = (size_t) lr.perm_plan[r % (size_t) P];
-                const double rt = ent_step * (double) lr.p->H[r] / hs;
+                const double rt = split_step * (double) lr.p->H[r] / hs;
                 pr.rate[sl] += rt;
                 for (int k = 0; k < rp::kMaxNt && es > 0.0; ++k) pr.nt_hist[sl].w[k] += rt * ew[k] / es;
             }
