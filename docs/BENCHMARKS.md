@@ -168,3 +168,21 @@ ERROR on invalid input, and QUIT or EOF to unload.
 ## Lane census (where the CPU lane's time goes)
 
 `DS4_LANE_CENSUS=<file>` (off by default) counts, per layer and expert, the decode lane's calls, rows and how many of them the recode cache served. The engine writes the file every `DS4_LANE_CENSUS_SEC` seconds (60) and at exit. `python3 engine/tools/ds4_lane_census.py <file> --bw iq1_s=…,iq1x=…` turns it into lane time by format, heat concentration, the ms per step that more recode budget would save (best value per GB first), how well the current recode budget is spent, and how much RAM cold copies hold. Calibrate `--bw` (GB/s per socket, in each format's own bytes) on the box with `ds4_iq1_fast_test --bench` and `ds4_iq2_rows_test --bench`.
+
+### DeepSeek answer boundaries (#1392)
+
+Set `MAYA_DS4_RECLOSE_STRICT=1` (fallback `DS4_RECLOSE_STRICT=1`) for
+thinking requests that can wait for complete answer segments. The default
+keeps the upstream 400-character streaming window. Strict mode holds the
+current segment up to the request's generation limit, forwarding keepalives.
+A second end-of-thinking token reclassifies the held segment as reasoning.
+A distinct opening token at a clean content boundary preserves preceding
+answer text. Tool events release the buffer. This changes neither sampling
+nor the number of generated tokens.
+
+Measure time to first **visible answer** separately from first engine token.
+The trade-off is delayed output and memory proportional to buffered events.
+A stray second close can hide genuine answer text. Commentary without any
+control token cannot be distinguished from intended prose. Run
+`python -m unittest serve.test_ds4_reclose` from `engine/` with server
+dependencies installed. Unset the switch to restore normal streaming.

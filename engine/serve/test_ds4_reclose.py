@@ -81,6 +81,46 @@ class Reclose(unittest.TestCase):
         self.assertEqual(run(script, thinking=False), run(script, thinking=False, hold=0))
 
 
+@mock.patch.object(S, "DS4_RECLOSE_STRICT", True)
+class Strict(unittest.TestCase):
+    def test_long_early_close(self):
+        import random
+        text = "".join(random.Random(32).choices("abcdefghijklmnop", k=1200))
+        r, c, _, done = run("A</think>" + text + "</think>OK")
+        self.assertEqual((r, c), ("A" + text, "OK"))
+        self.assertGreaterEqual(done["reasoning_tokens"], len(text))
+        self.assertLessEqual(done["reasoning_tokens"], done["completion_tokens"])
+
+    def test_explicit_reopen_keeps_answer_prefix(self):
+        self.assertEqual(run("A</think>one<think>B</think>two")[:2], ("AB", "onetwo"))
+        self.assertEqual(run("A</think>one<think></think>two")[:2], ("A", "onetwo"))
+
+    def test_code_and_normal_text(self):
+        text = "show `<think>x</think>` here"
+        self.assertEqual(run("A</think>" + text)[:2], ("A", text))
+        self.assertEqual(run("A</think>Answer")[:2], ("A", "Answer"))
+        self.assertEqual(run("Plain", thinking=False)[:2], ("", "Plain"))
+
+    def test_tool_boundary(self):
+        r, c, tools, _ = run("A</think>go" + call("ls"), tools=True)
+        self.assertEqual((r, c), ("A", "go"))
+        self.assertIn("tool_call", tools)
+
+    def test_cancel_does_not_flush_partial_text(self):
+        closed = []
+        def stream():
+            try:
+                yield S.THINK_CLOSED, 1
+                yield "event", Event("content", "unclassified")
+                yield "ping", None
+            finally:
+                closed.append(True)
+        gen = S.reclose_as_reasoning(stream(), strict=True)
+        self.assertEqual(next(gen), ("ping", None))
+        gen.close()
+        self.assertEqual(closed, [True])
+
+
 class Wrapper(unittest.TestCase):
     """reclose_as_reasoning on its own items."""
 

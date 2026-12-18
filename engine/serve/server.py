@@ -725,13 +725,18 @@ def without_reasoning(answer):
 # THINK_RECLOSE_HOLD characters, a tool call, or a new thinking - and a second close turns what was held into reasoning.
 # Text beyond the hold has gone out already and stays the answer's.  The tokens are the same; only their label moves.
 # MAYA_THINK_RECLOSE_HOLD=0: no hold (as before).
+# Opt-in for clients that prefer complete segments to incremental text. Only
+# the current request's remaining generation can be held, never the prompt.
+DS4_RECLOSE_STRICT = os.getenv("MAYA_DS4_RECLOSE_STRICT", os.getenv("DS4_RECLOSE_STRICT")) == "1"
+THINK_REOPENED = "think_reopened"
 THINK_RECLOSE_HOLD = max(0, int(os.environ.get("MAYA_THINK_RECLOSE_HOLD") or 400))
 THINK_CLOSED = "think_closed"       # _answer's own item: (THINK_CLOSED, tokens so far); never leaves run()
 
 
-def reclose_as_reasoning(answer, limit: int | None = None):
+def reclose_as_reasoning(answer, limit: int | None = None, *, strict=False):
     """Service.run's items with DeepSeek's second end-of-thinking handled (see THINK_RECLOSE_HOLD); closed with it."""
     limit = THINK_RECLOSE_HOLD if limit is None else limit
+    ping_at = time.monotonic() + 5 if strict else 0
     state, held, size, at, moved = "idle", [], 0, 0, 0     # idle -> hold (after a close) -> spent (the hold overflowed)
 
     def out():
@@ -741,8 +746,14 @@ def reclose_as_reasoning(answer, limit: int | None = None):
     try:
         for item in answer:
             kind, value = item if isinstance(item, tuple) and len(item) == 2 else (None, None)
+            if kind == THINK_REOPENED:
+                # A real opening token identifies a precise boundary. Preserve
+                # all earlier answer text, even when the new block is empty.
+                yield from out()
+                state = "idle"
+                continue
             if kind == THINK_CLOSED:
-                if limit <= 0:
+                if not strict and limit <= 0:
                     continue
                 if state == "hold" and held:
                     # closed again with nothing but text since the last close: that text was thinking
@@ -761,7 +772,10 @@ def reclose_as_reasoning(answer, limit: int | None = None):
             if state == "hold" and kind == "event" and value.kind == "content":
                 held.append(value)
                 size += len(value.text or "")
-                if size > limit:
+                if strict and time.monotonic() >= ping_at:
+                    yield "ping", None
+                    ping_at = time.monotonic() + 5
+                if not strict and size > limit:
                     yield from out()
                     state = "spent"
                 continue
@@ -3610,6 +3624,7 @@ class Service:
             (_special_ids("</think%s>" % template.hy4_tag) or _special_ids("</think>")) \
             if getattr(template, "hy4", False) else _special_ids("</think>")
         self.think_end_id = end[0] if end else None
+        self.ds4_reopen_ids = _special_ids("<think>") if DS4_RECLOSE_STRICT and getattr(template, "deepseek", False) else []
         # Inkling 2 writes no think tags: its reasoning is a typed segment, <|content_thinking|> ... <|end_message|>,
         # and its answer the next message's <|message_model|><|content_text|> (or a call).  Its thinking budget closes
         # a segment with think_close_ids (the segment's end and the next message's opening); the engine does it
@@ -5746,7 +5761,7 @@ class Service:
         hidden thinking (prepare: a picture with thinking off, IK2_HIDDEN_THINK) has its reasoning events left out."""
         answer = self._answer(ids, thinking, tools, max_new, sampling, cancel)
         if getattr(self.template, "deepseek", False) and self.think_end_id is not None:
-            answer = reclose_as_reasoning(answer)      # (its THINK_CLOSED items: #1392)
+            answer = reclose_as_reasoning(answer, strict=DS4_RECLOSE_STRICT and thinking)  # #1392
         if getattr(self.template, "inkling", False) and (sampling or {}).get("_prefill") == IK2_HIDDEN_THINK:
             return without_reasoning(answer)
         return answer
@@ -6077,7 +6092,21 @@ class Service:
                                     and not parser.token_only_end and LATE_CLOSE:
                                 parser.late_close = True
                         text, stopped = detok.push(t), False
-                        if t == self.think_end_id and parser.token_only_end:
+                        # DeepSeek normally closes once. Handle an explicit
+                        # re-opening only for a control ID, never a text match.
+                        marker = (DS4_RECLOSE_STRICT and thinking and parser.token_only_end
+                                  and parser.state == "content"
+                                  and (t == self.think_end_id or t in self.ds4_reopen_ids))
+                        literal = marker and (parser.call_opened or parser.in_code_after(held))
+                        if marker and not literal and not parser.buf and not held and t in self.ds4_reopen_ids:
+                            yield THINK_REOPENED, n
+                            parser.state = "reasoning"
+                            in_think = True
+                            seg["ids"].append(t)
+                            reasoning_tokens += 1
+                            lp_wait.clear()
+                            continue
+                        if t == self.think_end_id and parser.token_only_end and not literal:
                             # the token's own text: the tag is no one's text.  Not only when it closes the reasoning
                             # (end_think): a model that closes twice - or the answer's continuation, a reasoning that
                             # was already closed (see the last restart) - would otherwise put the tag verbatim into
