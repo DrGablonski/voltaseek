@@ -309,6 +309,17 @@ precedence over the matching `DS4_...` variable. The two switches are independen
   time. The spec above is what the Haswell development box measured as >= 3 %
   faster than the lane's default rows in every repeat at 14 and 18 threads;
   the Broadwell box has to confirm it.
+* IQ1_S gate/up row variants. Each is off by default and reads `MAYA_DS4_<NAME>` first, then `DS4_<NAME>`. Each is bit-exact
+  to the rows it replaces and needs no stored copy:
+  * `MAYA_DS4_IQ1_FAST8=1` extends the existing `MAYA_DS4_IQ1_FAST` (packed activations, 1–4 tokens) to 5–16 tokens. It
+    takes up to eight tokens per pass. Calls of 1–4 tokens still follow `MAYA_DS4_IQ1_FAST`.
+  * `MAYA_DS4_IQ1_PF=1` makes the raw IQ1_S rows prefetch, for each block, the lines of the same block two rows ahead while they work on the
+    current one. With `MAYA_IQ1S_MULTI=1` it also takes the one-token calls that otherwise go to ggml-cpu's dot.
+  * `MAYA_DS4_IQ1X_PF=1` does the same for the iq1x recode.
+
+  These rows only run where the IQ1_S own rows run. On the TP2 path that means `DS4_IQ1S_ROWS=1`, or `MAYA_IQ1S_MULTI=1`
+  for calls of two or more tokens. Otherwise ggml-cpu's dot computes IQ1_S and the switches have no effect.
+  `ds4_lane_bench --replay` reports the jobs per kernel, so check that the candidate actually ran.
 * In serve mode, set either switch in the `DS4_LIVE_TUNE` file for the next
   request boundary. The prefixed key wins within the file. Removing a key
   on reload restores its environment value. Switching the LUT on needs the
@@ -503,6 +514,134 @@ compares the policies at an identical byte budget: `--recode-policy prof|gain [-
 while the replay runs another: the hot set moved), `--job-rows GU,DN` and `--act-local` (job size / remote-activation
 sensitivity, bench only). Use `numactl -N1 -m1 ... --parts 1 --threads 14` on a machine whose node 0 is short of RAM: a part that
 spills to the other node (`MPOL_PREFERRED`) makes the recoded copies, allocated last, slower than they are.
+
+### Offline lane results (Dec 18, 2026, development box)
+
+**This is not the production box.** The development machine is 2× Xeon E5-2699 v3 (Haswell-EP: same AVX2 + FMA + BMI2 ISA as
+Broadwell, 18 cores and 45 MB L3 per socket, DDR4). The replay uses the synthetic CI profile
+(`engine/tests/data/ds4_lane_profile_ci.txt`: 8 layers, IQ1_S gate/up with IQ2_XXS / IQ2_XS / IQ2_S down), seed 1, 390 MB of
+weights. That is about 20 pool experts (~150 MB) per step, so the data is read from DRAM. No recode copy was used. Each row
+below is one process:
+
+1. 65 s of warm-up.
+2. ABBA then BAAB, twice (16 segments of identical work). The output hashes of the two arms matched in every segment.
+
+The ratio is B/A of the step's median `total`, taken over the 8 adjacent A/B pairs, as median (min–max). Raw output is in
+[`docs/data/cpu-lane-2026-12-18/`](data/cpu-lane-2026-12-18/).
+
+The arms are live switches, with `MAYA_DS4_IQ2_SELECT='xxs:5-16|xs:2-16|s:5,7-16'` exported and LUT, IQ2_FAST and both PF
+switches set to 0:
+
+| Arm | Live switches | Meaning |
+|---|---|---|
+| `own` | `iq1s_rows=1`, rest 0 | IQ1_S own rows (one-GPU path, or `DS4_IQ1S_ROWS=1`) |
+| `ggml` | `iq1s_rows=0`, rest 0 | IQ1_S through ggml-cpu's dot (TP2 path default) |
+| `cand` | `iq1s_rows=1 iq1_fast=1 iq1_fast8=1 iq2_fast2=1` | all candidates |
+| `iq1` | `cand` without `iq2_fast2` | IQ1 candidates only |
+| `iq2` | `own` + `iq2_fast2=1` | IQ2 candidate only |
+
+| Run | Pinning, threads | A → B | B/A median (min–max) | A ms per step (gate/up, down) | B ms per step (gate/up, down) |
+|---|---|---|---:|---:|---:|
+| own_cand_14a | `-N0 -m0`, 14 | own → cand | **0.925** (0.917–0.931) | 13.10 (7.70, 4.54) | 12.11 (6.99, 4.28) |
+| own_cand_14b | `-N0 -m0`, 14 | own → cand | **0.923** (0.916–0.932) | 13.18 (7.75, 4.58) | 12.18 (7.03, 4.31) |
+| own_iq1_14 | `-N0 -m0`, 14 | own → iq1 | 0.946 (0.937–0.949) | 13.21 (7.75, 4.58) | 12.47 (7.02, 4.61) |
+| own_iq2_14 | `-N0 -m0`, 14 | own → iq2 | 0.974 (0.966–0.979) | 13.16 (7.73, 4.58) | 12.83 (7.72, 4.27) |
+| own_cand_18 | `-N0 -m0`, 18 | own → cand | 0.948 (0.914–0.980) | 11.14 (6.38, 3.92) | 10.50 (5.91, 3.72) |
+| own_cand_28 | `-N0,1 -m0,1`, 28, 2 parts | own → cand | 0.937 (0.928–0.987) | 7.46 (4.16, 2.43) | 7.10 (3.92, 2.30) |
+| own_cand_1 | `-C2 -m0`, 1 | own → cand | 0.914 (0.853–0.975) | 127.3 (82.3, 45.0) | 117.9 (75.4, 41.7) |
+| ggml_cand_14 | `-N0 -m0`, 14 | ggml → cand | **0.586** (0.582–0.589) | 20.75 (15.22, 4.59) | 12.15 (7.01, 4.31) |
+| ggml_cand_28 | `-N0,1 -m0,1`, 28, 2 parts | ggml → cand | 0.598 (0.593–0.611) | 11.43 (8.15, 2.39) | 6.85 (3.76, 2.26) |
+| ggml_cand_1 | `-C2 -m0`, 1 | ggml → cand | 0.534 (0.518–0.561) | 216.8 (170.3, 44.8) | 116.1 (74.1, 41.5) |
+
+Other phases, both arms, 14 threads:
+
+| Phase | ms per step |
+|---|---:|
+| Activation quantisation (x + h) | ~0.80 |
+| Dispatch overhead | ~0.05 |
+| Wait (idle threads × phase wall) | ~6 |
+
+The idle share comes from small groups: most entries have 1–2 tokens.
+
+Memory: weights were 390.1 MB in every arm. The candidates add no stored copies, only per-call scratch. An earlier campaign, before the review fixes, gave the same ratios within ±0.02 (0.928, 0.596,
+0.950, 0.976, 0.935, 0.616, 0.896, 0.552).
+
+What this does and does not say:
+
+* Against the IQ1_S own rows, the candidates take **6–9 % off the lane's wall** here. Two thirds of that comes from IQ1
+  (FAST + FAST8) and one third from IQ2_FAST2. This is short of a 15 % target.
+* Against ggml-cpu's IQ1_S dot, the candidates take about **40 %** off. On this machine ggml-cpu's dot is about 2× slower
+  than the own rows at every token count, including one token. A source comment in `own_nt` claims the opposite for
+  Broadwell at nt = 1 ("native wins"). That claim and the path the box actually runs (`DS4_IQ1S_ROWS`, `MAYA_IQ1S_MULTI`)
+  decide which of the two rows applies. Measure it on the box with the campaign below.
+* These are lane numbers from a synthetic profile on another CPU. Do not derive model tok/s from them (see the replay
+  section above).
+
+Kernel microbenchmarks (one socket, 14 threads, ns per 256-weight block, ABBA medians; IQ1 width 5120, IQ2 5120×2304):
+
+| Kernel | Result |
+|---|---|
+| IQ1_FAST vs raw IQ1_S | −9 to −13 % at nt 2–4; about −4 % at nt 1 |
+| IQ1_FAST8 vs raw IQ1_S | −8 to −13 % at nt 6–16; nt 5 is within noise |
+| IQ2_FAST2 + SELECT vs lane default | in-spec cells 0.69–0.90 (XS 2–16: 0.69–0.76; XXS / S 5–16: 0.69–0.90); out-of-spec cells 1.00 ± 0.02 |
+| IQ1_PF | −3 to −4 % at nt 1 on an idle socket, inconsistent under contention |
+| IQ1X_PF | no consistent gain |
+| `iq1_lut` vs iq1x | never faster at any nt |
+
+Negative results (built, measured, not kept):
+
+* For IQ1:
+  * Broadcast + blend unpacking, `vpgatherqq` grid loads, fused gate + up over two rows, and a joint-unpack LUT across tokens.
+  * Chunk pairing, which was not bit-exact.
+* For IQ2: IQ2_S under IQ2_FAST loses because GCC turns its index loads into `vpextrw`. FAST2 at 1–4 tokens gains at most
+  0–8 % (except IQ2_XS at 2–4), so those widths stay on the proven rows.
+* For the recode budget: iq1x is DRAM-bound at nt = 1 from about 8 threads, so a recode only pays at nt ≥ 3.
+* For the plan: `MAYA_DS4_Q4X_PLAN=gain` against the profile preload at the same byte budget was 3–14 % faster in the replay
+  with about half the bytes and build time. Against no recode it was a wash on the CI profile and about −10 % on a
+  high-token profile.
+* `--act-local` (node-local activations) was slower. Job rows gu 8 / dn 64 looked about 4 % better in 2 repeats. That is not
+  a result, and the engine is unchanged.
+
+Gaps:
+
+* No Broadwell, so the E5-2680 v4's 14 cores, DDR4-2133 and pdep timing are unmeasured.
+* No real census, so the token and reuse mix is synthetic.
+* The flow tickets' overlap of the GU, Q and DN phases is not replayed; the replay runs the steps arrangement.
+* The MSVC build is unverified.
+* IQ1_PF is unproven.
+* No GPU window, so the engine path was not timed end to end.
+
+#### Reproducing on the box
+
+One command runs the correctness checks (exit 2 before any timing if one fails), the replay ABBA runs on one socket, both
+sockets and one thread, the kernel microbenchmarks and a `MAYA_DS4_Q4X_GAIN` calibration. It takes about 40 min. Run it on an
+idle box, from the repository root, with a CPU build directory or the unpacked CI artifact `ds4-cpu-benches`:
+
+```bash
+engine/tools/ds4/cpu_lane_campaign.sh build/cpu lane-campaign-$(hostname)-$(date +%Y%m%d) \
+  --profile lane_profile.txt        # optional: a profile exported from the box's census (default: the CI profile)
+```
+
+`--dry-run` prints the commands and `--quick` is a 5-minute smoke test. `summary.txt` lists the B/A median per run, and every
+run's `.txt` / `.jsonl`, `env.txt` and `gain14.csv` are in the output directory.
+
+#### A/B for the next GPU window
+
+This uses the resident A/B protocol above: warm, control, candidate, candidate, control, the planner fixed, and identical IDs
+and pair logits required. Keep all GPU, CUDA Graph, session and draft settings as in production.
+
+```bash
+# control: production environment unchanged
+# candidate (CPU kernels only; everything else identical):
+DS4_IQ1S_ROWS=1 MAYA_DS4_IQ1_FAST=1 MAYA_DS4_IQ1_FAST8=1 \
+MAYA_DS4_IQ2_FAST2=1 MAYA_DS4_IQ2_SELECT='xxs:5-16|xs:2-16|s:5,7-16'
+```
+
+If the box already runs `DS4_IQ1S_ROWS=1` or `MAYA_IQ1S_MULTI=1`, keep that in both arms and add only the other four. Use
+the campaign's `s14_ggml_cand` and `s14_own_cand` ratios to predict which case applies. Optional later arms, one change at a time:
+
+* `MAYA_DS4_Q4X_PLAN=gain MAYA_DS4_Q4X_GAIN=gain14.csv` against the current preload, with the same `MAYA_DS4_Q4X_GB`.
+* `MAYA_IQ1S_MULTI=1 MAYA_DS4_IQ1_PF=1` instead of `DS4_IQ1S_ROWS=1`.
 
 ### DeepSeek answer boundaries (#1392)
 
