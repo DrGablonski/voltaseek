@@ -1,7 +1,7 @@
 // tests/ds4_lane_gain.hpp - ds4_lane_bench --gain-calibrate <out.csv>: the recode plan's gain table (src/ds4/ds4_recode_plan.hpp)
 // measured on this machine - what MAYA_DS4_Q4X_PLAN=gain reads through MAYA_DS4_Q4X_GAIN=<out.csv>.
 //
-//   ds4_lane_bench --gain-calibrate gain.csv [--threads T] [--reps R] [--only gu:2,dn:1,...] [--mb MB]
+//   ds4_lane_bench --gain-calibrate gain.csv [--threads T] [--reps R] [--only gu:2,dn:1,...] [--mb MB] [--iq1s-rows 0|1]
 //
 // For every role (gu = gate+up, dn = down) and recode kind (1 q4x, 2 iq1x, 3 / 4 q4x16, 5 iq1_lut) the machine runs, and for
 // nt = 1..8 tokens an entry: a stream of whole experts' matrices (more than L3 holds, as the lane sees them) through the
@@ -22,12 +22,20 @@ namespace rp = maya::ds4::recode_plan;
 inline int gain_calibrate_main(int argc, char** argv) {
     std::string out_path, only;
     int threads = 14, reps = 11;
+    bool iq1s_rows = false;
     double mb = 96.0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto val = [&]() -> std::string { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
         if (a == "--gain-calibrate") out_path = val();
-        else if (a == "--threads") threads = std::max(1, std::atoi(val().c_str()));
+        else if (a == "--iq1s-rows") {
+            const std::string v = val();
+            if (v != "0" && v != "1") {
+                std::fprintf(stderr, "gain-calibrate: --iq1s-rows expects 0 or 1\n");
+                return 2;
+            }
+            iq1s_rows = v == "1";
+        } else if (a == "--threads") threads = std::max(1, std::atoi(val().c_str()));
         else if (a == "--reps") reps = std::max(3, std::atoi(val().c_str()));
         else if (a == "--only") only = "," + val() + ",";
         else if (a == "--mb") mb = std::max(8.0, std::atof(val().c_str()));
@@ -46,6 +54,8 @@ inline int gain_calibrate_main(int argc, char** argv) {
     std::vector<int> v0(cpus.begin() + 1, cpus.begin() + threads);
     Pool pool(threads - 1, v0, 20000);
     os::pin_self(cpus[0]);
+    gg::iq_cpu_iq1s_rows(iq1s_rows);
+    std::printf("gain-calibrate: raw IQ1_S --iq1s-rows %d (other dispatch switches from environment)\n", (int) iq1s_rows);
     gg::iq_cpu_row_hint(E);
 
     // the raw type of a kind, gate+up and down (a kind takes one raw type)

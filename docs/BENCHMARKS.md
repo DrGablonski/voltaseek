@@ -482,7 +482,10 @@ MAYA_DS4_Q4X_PLAN=gain MAYA_DS4_Q4X_GAIN=gain.csv MAYA_DS4_Q4X_GB=... maya-ds4 .
 ```
 
 `--gain-calibrate` streams whole experts' matrices (more than L3) through the lane's 64-row jobs for nt = 1..8, raw rows (the
-production dispatch with the environment's switches) against each recoded form, and writes the median of the passes. The CSV
+production dispatch with the environment's switches) against each recoded form, and writes the median of the passes.
+Raw IQ1_S defaults to `--iq1s-rows 0` like TP2. Pass `--iq1s-rows 1` to match an engine running with
+`DS4_IQ1S_ROWS=1`. The bench prints this setting. Keep other overrides such as `MAYA_IQ1S_MULTI` consistent with the engine.
+The CSV
 (`#` comments; a file replaces the built-in points of every `(role, kind)` it mentions, interpolating between the nt it gives):
 
 ```
