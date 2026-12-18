@@ -10,7 +10,7 @@
 //   E,il,e,in_ram,rc_gu,rc_dn,prof,calls,rows,rc_gu_calls,rc_dn_calls
 // lane_calls: the layer's cpu_experts_iq calls (one a decode step and conversation group that has a RAM expert there);
 // bytes: an expert's whole matrices (all NUMA parts), raw as the lane reads them, rc as the recode cache holds them
-// (0: no form for that role); kinds as Q4xLayer's (1 q4x, 2 iq1x, 3 q4x16 from IQ2_XS, 4 q4x16 from IQ2_S).
+// (0: no form for that role); kinds as Q4xLayer's (1 q4x, 2 iq1x, 3 q4x16 from IQ2_XS, 4 q4x16 from IQ2_S, 5 iq1_lut).
 // E rows: every expert the lane computed, and every expert with a RAM copy (in_ram), computed or not.
 #pragma once
 

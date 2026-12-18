@@ -1,5 +1,5 @@
-// IQ2 decode rows and the 4-bit recodes q4x / q4x16 (both sources) vs ggml-cpu, bit for bit, 1-8 tokens. Run the same inputs
-// with DS4_Q4X_FAST=0 and 1.
+// IQ2 decode rows and the 4-bit recodes q4x / q4x16 (both sources) vs ggml-cpu, bit for bit, 1-16 tokens. Run the same inputs
+// with DS4_IQ2_FAST and DS4_Q4X_FAST off and on.
 // --bench --threads N: stream whole expert matrices through the lane's 64-row jobs (weight GB/s, not counting
 // activations or multiplying by tokens). Pin to a socket with numactl -N0 -m0.
 #include "../src/ds4/ds4_gguf_cpu.hpp"
@@ -56,11 +56,11 @@ bool run(Format fmt, int n, maya::ds4::Pool* pool) {
     const auto down = fmt.recode == 8 ? gg::iq_cpu_q4x_down : fmt.recode == 16 ? gg::iq_cpu_q4x16_down : gg::iq_cpu_down;
     const auto* w = fmt.recode ? packed.data() : raw.data();
     const size_t ab = ggml_row_size(GGML_TYPE_Q8_K, n);
-    std::vector<uint8_t> a(ab * 8);
-    std::vector<float> x(n), got(8 * total, -7.f);
-    const void* act[8];
-    float* out[8];
-    for (int t = 0; t < 8; ++t) {
+    std::vector<uint8_t> a(ab * 16);
+    std::vector<float> x(n), got(16 * total, -7.f);
+    const void* act[16];
+    float* out[16];
+    for (int t = 0; t < 16; ++t) {
         for (auto& v : x) v = (int(rng() % 2001) - 1000) * 0.001f;
         ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float(x.data(), a.data() + t * ab, n);
         act[t] = a.data() + t * ab;
@@ -69,7 +69,7 @@ bool run(Format fmt, int n, maya::ds4::Pool* pool) {
     if (!bench) {
         std::vector<float> ref(got.size());
         const auto dot = ggml_get_type_traits_cpu(fmt.type)->vec_dot;
-        for (int nt = 1; nt <= 8; ++nt) {
+        for (int nt = 1; nt <= 16; ++nt) {
             std::fill(got.begin(), got.end(), -7.f);
             std::fill(ref.begin(), ref.end(), -7.f);
             down(f, w, act, nt, out, 3, 18);
@@ -114,6 +114,25 @@ int main(int argc, char** argv) {
     } else if (argc != 1) return 2;
     ggml_cpu_init();
     if (!ggml_cpu_has_avx2() || !ggml_cpu_has_fma() || !ggml_cpu_has_f16c()) return 77;
+    if (!threads) {
+        const bool selective = gg::iq_cpu_iq2_selective();
+        const bool enabled = gg::iq_cpu_iq2_fast_enabled();
+        // One bit per token count. Also exercise live off/on and restoring the environment.
+        for (int live : {0, 1, -1}) {
+            gg::iq_cpu_switches(-1, live);
+            const bool on = live < 0 ? enabled : live != 0;
+            for (int type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ1_S}) {
+                const unsigned mask = type == GGML_TYPE_IQ1_S ? 0u : !selective ? 0x1fffeu
+                                    : type == GGML_TYPE_IQ2_XXS ? 0x116u : type == GGML_TYPE_IQ2_XS ? 0x1cu : 0u;
+                for (int nt = 0; nt <= 17; ++nt) {
+                    if (gg::iq_cpu_iq2_fast_use(type, nt) != (on && (mask & (1u << nt)))) {
+                        std::fprintf(stderr, "IQ2 dispatch mismatch: type=%d nt=%d live=%d\n", type, nt, live);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
     std::vector<int> cores;
     if (threads) {
         cores = maya::kernels::cpu::physical_cores(false);
@@ -124,6 +143,10 @@ int main(int argc, char** argv) {
     maya::ds4::Pool pool(threads ? threads - 1 : 0, cores, 20000);
     const char* own = std::getenv("DS4_IQ_OWN");
     for (auto fmt : formats) {
+        if (!threads && !fmt.recode && gg::iq_cpu_iq2_fast_enabled() && !gg::iq_cpu_iq2_fast_ok(fmt.type)) {
+            std::fprintf(stderr, "%s failed the fast down bit check\n", fmt.name);
+            return 1;
+        }
         if (!threads && !fmt.recode && own && std::atoi(own) == 1 && !gg::iq_cpu_own_rows(fmt.type)) {
             std::fprintf(stderr, "%s failed the lane's bit check\n", fmt.name);
             return 1;

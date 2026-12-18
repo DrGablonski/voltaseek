@@ -4859,7 +4859,7 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n, int ben
     return tokens_same && spec_same && same_rows == rows ? 0 : 1;
 }
 
-// Standalone test protocol. Only change the window planner between completed
+// Standalone test protocol. Only change the planner and CPU rows between completed
 // commands. Prompts start from scratch while weights and recoded experts stay hot.
 int lane_bench(maya::ds4::Model& m) {
     const char* fly = ds4_env("DS4_FLY_WINDOW");
@@ -4870,8 +4870,16 @@ int lane_bench(maya::ds4::Model& m) {
     while (std::getline(std::cin, line) && line != "QUIT") {
         ds4_lane_bench::Request r;
         if (!ds4_lane_bench::parse(line, m.seq_count(), m.vocab(), m.max_context(), r) ||
-            (r.confidence >= 0 && m.draft_block() <= 0)) {
+            (!r.cpu && r.confidence >= 0 && m.draft_block() <= 0)) {
             std::puts("ERROR expected SOLO|PAIR min_rows tokens confidence id,id,... [eager] (PAIR needs two slots and confidence 0)");
+            std::fflush(stdout);
+            continue;
+        }
+        if (r.cpu) {
+            if (m.lane_bench_cpu(r.lut, r.fast))
+                std::printf("CPU iq1_lut=%d iq2_fast=%d\n", (int) r.lut, (int) r.fast);
+            else
+                std::puts("ERROR CPU mode unavailable (check recode cache and AVX2 bit checks)");
             std::fflush(stdout);
             continue;
         }
@@ -4916,7 +4924,7 @@ int lane_bench(maya::ds4::Model& m) {
         const auto& s = m.stats();
         std::printf("DONE min_rows=%d solo_splits=%lld pair_splits=%lld eager=%d "
                     "captures=%lld replays=%lld pair_replays=%lld invalidations=%lld evictions=%lld "
-                    "fallbacks=%lld graph_launches=%lld\n", r.min_rows,
+                    "fallbacks=%lld graph_launches=%lld lut_rows=%lld fast_rows=%lld\n", r.min_rows,
                     (long long) (s.lane_pipe_solo - before.lane_pipe_solo),
                     (long long) (s.lane_pipe_pairs - before.lane_pipe_pairs), (int) r.eager,
                     (long long) (s.lane_graph_captures - before.lane_graph_captures),
@@ -4925,7 +4933,8 @@ int lane_bench(maya::ds4::Model& m) {
                     (long long) (s.lane_graph_invalidations - before.lane_graph_invalidations),
                     (long long) (s.lane_graph_evictions - before.lane_graph_evictions),
                     (long long) (s.lane_graph_fallbacks - before.lane_graph_fallbacks),
-                    (long long) (s.lane_graph_launches - before.lane_graph_launches));
+                    (long long) (s.lane_graph_launches - before.lane_graph_launches),
+                    (long long) (s.lane_lut_rows - before.lane_lut_rows), (long long) (s.lane_fast_rows - before.lane_fast_rows));
         std::fflush(stdout);
     }
     return 0;

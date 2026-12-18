@@ -263,6 +263,118 @@ lines. The driver checks the two slots of each draft schedule across modes
 in memory and omits the IDs from JSON. Ordinary paired logits are still
 checked against solo logits. Use FLy off for the exact acceptance gate.
 
+## AVX2 gate/up LUT and IQ2 down
+
+Both experiments default to off. A `MAYA_DS4_...` environment variable takes
+precedence over the matching `DS4_...` variable. The two switches are independent.
+
+* [#10](https://github.com/luis-7654/voltaseek/issues/10) uses
+  `MAYA_DS4_IQ1_LUT=1` at load to replace the iq1x gate/up recode with
+  `iq1_lut` for hot IQ1_S experts. Enable the existing cache with
+  `MAYA_DS4_Q4X_GB` and a mode allowing iq1x. The same NUMA slabs, heat
+  ordering and admission limits apply. Each 16-row tile costs 74 bytes per
+  256 weights per row (50 raw, 80 iq1x), rounded up to whole tiles per
+  matrix and NUMA part. The cache holds one recode per role. At dispatch,
+  the LUT uses AVX2 shuffles of exact two-activation sums, shared by gate
+  and up. Cold experts, calls above 16 tokens and a disabled LUT on this
+  layout use raw IQ1_S. The down recode is unchanged.
+* [#11](https://github.com/luis-7654/voltaseek/issues/11) uses
+  `MAYA_DS4_IQ2_FAST=1` for raw IQ2_XXS, IQ2_XS and IQ2_S down rows with
+  1–16 tokens. It packs Q8_K by chunk, reuses decoded signs and scales
+  across up to four tokens per pass and keeps one integer sum per token.
+  It adds no stored weight copies. Existing q4x and q4x16 hits keep their
+  kernels. Both experiments require first-use bit checks against ggml.
+* Set `MAYA_DS4_IQ2_SELECTIVE=1` at process startup to restrict IQ2_FAST to
+  IQ2_XXS with 1, 2, 4 or 8 tokens per expert and IQ2_XS with 2–4 tokens.
+  IQ2_S and other widths keep the old path. This opt-in Broadwell policy
+  leaves IQ2_FAST off until explicitly enabled. Without the restriction
+  IQ2_FAST retains its original coverage. Cached down rows are unchanged.
+  Dispatch and fast-row accounting use the same eligibility check.
+* In serve mode, set either switch in the `DS4_LIVE_TUNE` file for the next
+  request boundary. The prefixed key wins within the file. Removing a key
+  on reload restores its environment value. Switching the LUT on needs the
+  LUT layout allocated at startup. Changing the cache layout requires a reload.
+
+### CPU-only checks and timing
+
+Use the CPU build directory or unpack the CI artifact `ds4-cpu-benches`.
+The two row tests compare every token count from 1 through 16 against
+ggml-cpu by byte comparison. The LUT test includes partial tiles and the
+gate/up epilogue. The lane check compares complete expert outputs bit for bit with a raw
+control, then checks them against a double reference. The explicit `iq1_lut` format always selects that recode in
+the synthetic benchmark. The `_down` formats pair IQ1_S gate/up with the
+named IQ2 down format. The original `iq2_xxs` and `iq2_s` entries use IQ3 down.
+
+```bash
+set -e
+export MAYA_FORCE_AVX2=1 DS4_IQ_AVX2=1 DS4_IQ512=0
+./ds4_iq1_fast_test
+for fast in 0 1; do
+  MAYA_DS4_IQ2_FAST=$fast ./ds4_iq2_rows_test
+  MAYA_DS4_IQ2_FAST=$fast ./ds4_lane_bench --threads 2 --check --experts 8 \
+    --formats iq1_s,iq1_lut,iq2_xxs_down,iq2_xs_down,iq2_s_down
+done
+for on in 0 1 1 0; do
+  echo "candidate=$on"
+  MAYA_DS4_IQ1_LUT=$on numactl -N0 -m0 ./ds4_iq1_fast_test --bench --threads 14
+  MAYA_DS4_IQ2_FAST=$on numactl -N0 -m0 ./ds4_iq2_rows_test --bench --threads 14
+done
+```
+
+Compare median ns/block separately for each token count. Use IQ1 width
+5120 and IQ2 shape 5120×2304. The IQ1 test always prints raw and iq1x and
+adds LUT timing when enabled. The single-matrix microbenchmark charges
+table construction once per matrix. The real gate/up job shares it across both.
+Repeat the four-run sequence before drawing conclusions.
+
+### Resident A/B
+
+After offline checks, use an isolated benchmark window. Start the driver
+from the repository root with a fixed pack, profile and prompt file as above.
+Use a cache budget that fits the test machine. This example restricts
+recoding to IQ1 and requests preload from the existing profile, keeping
+IQ2 down raw. Check that the log reports preloaded experts and LUT layers.
+
+```bash
+MAYA_DS4_Q4X_GB=2 MAYA_DS4_Q4X_MODE=iq1x MAYA_DS4_Q4X_PRELOAD=100 \
+MAYA_DS4_Q4X_HITS=65535 MAYA_DS4_IQ1_LUT=1 MAYA_DS4_IQ2_FAST=0 \
+timeout -k 30s 30m python3 engine/tools/ds4/lane_bench.py prompts.ids \
+  maya-ds4 --pack "$PACK" --gpus 0,1 --tp 2 --parallel 2 --dspark on --lane-bench
+```
+
+`CPU <iq1_lut> <iq2_fast>` changes both flags between completed commands
+and acknowledges them before any further measurement. The driver stops
+on a rejected mode. Warm each mode once, discard those results, then
+measure control, candidate twice, control. For IQ1 alone send the following.
+
+```text
+CPU 0 0
+SOLO 1 192 0.30 0
+PAIR 1 64 0 0
+CPU 1 0
+SOLO 1 192 0.30 0
+PAIR 1 64 0 0
+CPU 0 0
+SOLO 1 192 0.30 0
+PAIR 1 64 0 0
+CPU 1 0
+SOLO 1 192 0.30 0,0
+PAIR 1 64 0 0,0
+CPU 0 0
+SOLO 1 192 0.30 0
+PAIR 1 64 0 0
+```
+
+Repeat with `CPU 0 1` and then `CPU 1 1` replacing both candidate commands.
+End with `QUIT`. Repeat on several prompts with the planner held fixed.
+Require identical IDs, matching draft counts and passing pair logits.
+Check `lut_rows` and `fast_rows` in the JSON results for nonzero exposure
+to each enabled kernel. These count decode expert-token rows using the
+first NUMA part's placement at dispatch. A zero count gives no evidence
+for that kernel. The resident IQ1 control reads raw IQ1_S. Compare iq1x
+separately with the offline test or a second load with the LUT unset.
+Use measured `--bw iq1_lut=...` for a lane census containing cache kind 5.
+
 ## Lane census (where the CPU lane's time goes)
 
 `DS4_LANE_CENSUS=<file>` (off by default) counts, per layer and expert, the decode lane's calls, rows and how many of them the recode cache served. The engine writes the file every `DS4_LANE_CENSUS_SEC` seconds (60) and at exit. `python3 engine/tools/ds4_lane_census.py <file> --bw iq1_s=…,iq1x=…` turns it into lane time by format, heat concentration, the ms per step that more recode budget would save (best value per GB first), how well the current recode budget is spent, and how much RAM cold copies hold. Calibrate `--bw` (GB/s per socket, in each format's own bytes) on the box with `ds4_iq1_fast_test --bench` and `ds4_iq2_rows_test --bench`.

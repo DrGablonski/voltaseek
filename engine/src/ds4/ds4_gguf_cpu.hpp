@@ -110,6 +110,20 @@ void iq_cpu_q4x16_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up
                           float* const* ff, int r0, int r1, float limit);
 void iq_cpu_q4x16_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0,
                        int r1);
+/// Decode experiments. -1 restores the environment, 0/1 override at request boundaries.
+void iq_cpu_switches(int lut, int fast);
+bool iq_cpu_iq1_lut_enabled();
+bool iq_cpu_iq2_fast_enabled();
+bool iq_cpu_iq2_fast_ok(int type);
+/// Restrict the IQ2_FAST switch to measured AVX2 wins. Shared by dispatch and lane accounting.
+bool iq_cpu_iq2_selective();
+bool iq_cpu_iq2_fast_use(int type, int nt);
+/// IQ1_S gate/up recode. Allocate row_bytes(n) * round_up(rows, 16).
+bool iq_cpu_iq1_lut_ok(int type);
+size_t iq_cpu_iq1_lut_row_bytes(int n);
+void iq_cpu_iq1_lut_convert(const uint8_t* src, size_t src_row, int rows, int n, uint8_t* dst);
+void iq_cpu_iq1_lut_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
+                           float* const* ff, int r0, int r1, float limit);
 /// IQ1_S experts re-coded as 2-bit ternary (80 bytes / 256 weights = 1.60x raw IQ1_S; zero LUTs, zero pdep):
 /// 00 -> 0, 01 -> +1 (0x40), 10 -> -1 (0x80) fed directly to vpsignb. Bit-for-bit identical to ggml_vec_dot_iq1_s_q8_K
 /// (checked once by iq_cpu_iq1x_ok). Measured on Broadwell: 3.18x faster at nt=1, 4.14x at nt=4, 4.55x at nt=6.
