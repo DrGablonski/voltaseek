@@ -1270,7 +1270,6 @@ IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
             acc1[t] = 0.0f;
         }
         alignas(32) uint16_t ix[S * 32];
-        [[maybe_unused]] const char* const ahead = (const char*) x + (size_t) PFD * rb;
         [[maybe_unused]] const bool pf = PFD > 0 && r + PFD < r1;
         for (int i0 = 0; i0 < nb; i0 += S) {
             const int ns = nb - i0 < S ? nb - i0 : S;
@@ -1288,6 +1287,7 @@ IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
                 const int i = i0 + k;
                 if constexpr (PFD > 0) {
                     if (pf) {
+                        const char* const ahead = (const char*) x + (size_t) PFD * rb;
                         _mm_prefetch(ahead + (size_t) i * sizeof(block_iq1_s), _MM_HINT_T0);
                         _mm_prefetch(ahead + (size_t) i * sizeof(block_iq1_s) + sizeof(block_iq1_s) - 1, _MM_HINT_T0);
                     }
@@ -1417,11 +1417,11 @@ IQ_F16C void iq1x_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
             accf[t] = _mm256_setzero_ps();
             acc1[t] = 0.0f;
         }
-        [[maybe_unused]] const char* const ahead = (const char*) x + (size_t) PFD * rb;
         [[maybe_unused]] const bool pf = PFD > 0 && r + PFD < r1;
         for (int i = 0; i < nb; ++i) {
             if constexpr (PFD > 0) {
                 if (pf) {
+                        const char* const ahead = (const char*) x + (size_t) PFD * rb;
                     _mm_prefetch(ahead + (size_t) i * sizeof(BlockIq1x), _MM_HINT_T0);
                     _mm_prefetch(ahead + (size_t) i * sizeof(BlockIq1x) + sizeof(BlockIq1x) - 1, _MM_HINT_T0);
                 }
@@ -3368,7 +3368,7 @@ int iq_cpu_iq2_down_kernel(int type, int nt) {
     return 0;
 }
 
-bool iq_cpu_iq2_fast_use(int type, int nt) { return iq_cpu_iq2_down_kernel(type, nt) == 1; }
+bool iq_cpu_iq2_fast_use(int type, int nt) { return iq_cpu_iq2_down_kernel(type, nt) != 0; }
 
 void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
 #if defined(IQ_X86)

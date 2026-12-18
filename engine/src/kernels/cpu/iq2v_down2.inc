@@ -99,7 +99,8 @@ IQ_AVX2F void pass(const uint8_t* w, size_t rb, int nb, const void* const* act, 
                 IQ2V_KEEP(sum[t]);   // (the chain in order: no re-associated tree of spilled partial sums)
             }
         }
-        const float dx = _cvtsh_ss((uint16_t) (b[0] | (b[1] << 8)));
+        const int h = b[0] | (b[1] << 8);
+        const float dx = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h)));
 #pragma GCC unroll 8
         for (int t = 0; t < NT; ++t)
             acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(sum[t]), acc[t]);

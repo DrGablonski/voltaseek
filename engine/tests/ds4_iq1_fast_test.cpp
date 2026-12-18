@@ -290,8 +290,8 @@ struct Rows {
         };
         auto plain_pf = [&](int nt, const uint8_t* w, size_t rbytes, const void* const* a, float* const* out, int r0, int r1) {
             if (gg::iq_wide_enabled(nt, true))
-                return gg::iq_wide_passes<gg::iq1s_rows_avx2<7, 1>, gg::iq1s_rows_avx2<8, 1>, gg::iq1s_short_rows_t<1>>(w, rbytes, n, a, nt, out, r0, r1);
-            gg::iq1s_short_rows_t<1>(w, rbytes, n, a, nt, out, r0, r1);
+                return gg::iq_wide_passes<gg::iq1s_rows_avx2<7, 2>, gg::iq1s_rows_avx2<8, 2>, gg::iq1s_short_rows_t<2>>(w, rbytes, n, a, nt, out, r0, r1);
+            gg::iq1s_short_rows_t<2>(w, rbytes, n, a, nt, out, r0, r1);
         };
         auto ggml_rows = [&](int nt, const uint8_t* w, size_t rbytes, const void* const* a, float* const* out, int r0, int r1) {
             for (int r = r0; r < r1; ++r)
