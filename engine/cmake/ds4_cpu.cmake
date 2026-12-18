@@ -89,6 +89,29 @@ target_link_libraries(ds4_par_bench PRIVATE maya_kernels_cpu)
 add_executable(ds4_lane_bench tests/ds4_lane_bench.cpp src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq_cpu.cpp)
 target_include_directories(ds4_lane_bench PRIVATE third_party/ggml)
 target_link_libraries(ds4_lane_bench PRIVATE maya_kernels_cpu)
+# ds4_lane_bench --replay on the committed CI profile (tests/data/ds4_lane_profile_ci.txt): the census's calls replayed
+# with tiny pools, the recoded forms and live switches against a raw control bit for bit (--check), an ABBA of the
+# live switches (no warm-up, 1 round: the arms must give the same output hashes), and the same seed twice = the same
+# sequence (cmake/ds4_lane_replay_det.cmake); the same under MAYA_FORCE_AVX2
+set(_ds4_replay_args --replay ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/ds4_lane_profile_ci.txt --experts-per-layer 4 --steps 2
+    --threads 2 --parts 1 --recode iq1_lut --recode-mb 200)
+set(_ds4_replay_arms "iq1_lut=0,iq2_fast=0\\;iq1_lut=1,iq2_fast=1")
+foreach(_avx2 0 1)
+  set(_sfx "")
+  set(_env "")
+  if(_avx2)
+    set(_sfx "_avx2")
+    set(_env "MAYA_FORCE_AVX2=1;DS4_IQ_AVX2=1;DS4_IQ512=0;DS4_IQ_OWN=1")
+  endif()
+  add_test(NAME ds4_lane_replay_check${_sfx} COMMAND ds4_lane_bench ${_ds4_replay_args} --check --abba ${_ds4_replay_arms})
+  add_test(NAME ds4_lane_replay_abba${_sfx} COMMAND ds4_lane_bench ${_ds4_replay_args} --warmup-s 0 --rounds 1 --abba ${_ds4_replay_arms})
+  add_test(NAME ds4_lane_replay_det${_sfx} COMMAND ${CMAKE_COMMAND} -DBENCH=$<TARGET_FILE:ds4_lane_bench>
+           "-DARGS=${_ds4_replay_args}" -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ds4_lane_replay_det.cmake)
+  set_tests_properties(ds4_lane_replay_check${_sfx} ds4_lane_replay_abba${_sfx} ds4_lane_replay_det${_sfx}
+                       PROPERTIES TIMEOUT 120 ENVIRONMENT "${_env}")
+endforeach()
+set_tests_properties(ds4_lane_replay_check ds4_lane_replay_check_avx2 PROPERTIES PASS_REGULAR_EXPRESSION "check: ALL OK")
+set_tests_properties(ds4_lane_replay_abba ds4_lane_replay_abba_avx2 PROPERTIES PASS_REGULAR_EXPRESSION "B/A ratio")
 # the CPU lane's exact AVX-512 rows without VBMI (src/ds4/ds4_iq512_kern.inc: IQ2_XS, IQ3_XXS, IQ1_M) bit for bit
 # against ggml-cpu's dot, one thread, no GPU: forced on (any CPU with AVX-512 F/BW/VL/DQ and BMI2), and this CPU's
 # default choice; --bench times the rows
