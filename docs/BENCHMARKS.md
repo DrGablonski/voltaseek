@@ -155,7 +155,7 @@ Repeat around ring boundaries and on a long prompt that activates the sparse
 indexer. Keep the same reserve, profile, route settings and CPU affinity.
 
 ```bash
-export MAYA_DS4_LANE_PIPE=1 MAYA_DS4_GRAPHS=1 MAYA_DS4_GRAPHS_WINS=20
+export MAYA_DS4_LANE_PIPE=1 MAYA_DS4_GRAPHS=1 MAYA_DS4_GRAPHS_WINS=8
 export DS4_COPY_IDLE=0 MAYA_DS4_FLY_WINDOW=0
 common=(--pack "$PACK" --gpus 0,1 --tp 2 --dspark on --profile-readonly --no-expert-cache)
 for replay in 0 1; do
@@ -396,3 +396,75 @@ A stray second close can hide genuine answer text. Commentary without any
 control token cannot be distinguished from intended prose. Run
 `python -m unittest serve.test_ds4_reclose` from `engine/` with server
 dependencies installed. Unset the switch to restore normal streaming.
+
+## Adaptive TP2 experiments
+
+All new policies are opt-in. Start with fixed placement and the split GPU
+verification above. Keep `MAYA_DS4_FLY_WINDOW=0`, `DS4_COPY_IDLE=0`, and
+budget for ordinary and split graphs together. Eight buckets are a starting
+point only. Monitor both devices and stop on memory pressure.
+
+```bash
+export MAYA_DS4_LANE_PIPE=1 MAYA_DS4_GRAPHS=1 MAYA_DS4_GRAPHS_WINS=8
+export MAYA_DS4_LANE_PIPE_GRAPHS=1 DS4_COPY_IDLE=0 MAYA_DS4_FLY_WINDOW=0
+common=(--pack "$PACK" --gpus 0,1 --tp 2 --dspark on --profile-readonly)
+MAYA_DS4_LANE_BALANCE=1 MAYA_DS4_LANE_GRAPH_HOT=1 \
+  timeout -k 30s 60m maya-ds4 "${common[@]}" --no-expert-cache --ids "@$IDS" --lane-pipe-check
+timeout -k 30s 30m maya-ds4 "${common[@]}" --no-expert-cache --ids "@$IDS" --parallel 2 --multi-check --n 128
+```
+
+The expanded check forces all three cuts for each width from 4 to 16,
+exercises compact refill, and bypasses adaptive admission to require real
+replays. Use at least 69 prompt tokens. Check rejected drafts, logits,
+continuation, the single deliberate refusal and recovery before timing.
+These CLI checks do not exercise live swaps or request feedback.
+
+For an isolated `--serve --parallel 2` instance, enable one policy at a time.
+Use a private `DS4_LIVE_TUNE` file for changes between requests. A changed
+generation invalidates split keys and resets cut costs. Warm each arm again.
+
+* **Session placement** requires loading with expert cache enabled (omit
+  `--no-expert-cache`), `MAYA_DS4_LANE_SESSION=1`,
+  `MAYA_DS4_SESSION_SWAP=1` and `MAYA_DS4_SESSION_SWAP_PREFILL=1`.
+  Run a correctness pass with `DS4_CHECK_SWAPS=1` and then unset it completely
+  for timings. Require actual swaps and `post_swap` hits. Compare fixed-seed
+  outputs with a frozen control. Check for changed expert bytes and stale
+  routing after moves. Live `MAYA_DS4_LANE_MIGRATE=0` drains and freezes
+  placement. Earlier moves and heat survive. Reload the original profile
+  with fixed placement for a clean baseline.
+* **Split** with `MAYA_DS4_LANE_BALANCE=1` times the full solo window,
+  including the CPU join. It probes midpoint and adjacent cuts for 18 windows
+  per width and context band (below 8k, 8k to 32k, 32k and up), then probes
+  once per 32. Switching needs a 4% estimated gain. Pairs keep their boundary.
+* **Graphs** with `MAYA_DS4_LANE_GRAPH_HOT=1` share one refill journal per
+  rank and retain at most four split buckets within the global limit. The
+  first two visits to a shape run eagerly. Recapture after eviction needs
+  eight visits since the last attempt. Every 16th visit runs eagerly.
+  After four hits and three eager samples, replay must beat eager by 1%
+  or wait for a probe. Capture time still counts towards request throughput.
+  Inspect `ds4: split` for shifts, hits, captures, skips, evictions, invalidations
+  and fallbacks. Overlapping requests share some counters.
+* **Drafts** with `MAYA_DS4_DRAFT_FEEDBACK=1` learn from verified DSpark
+  prefixes separately per request and engine-reported phase. Every eight
+  rounds set a cap of 2 below 55% acceptance, 5 below 75%, otherwise 10.
+  Probe the normal horizon after each 16 rounds. Confidence and cost controls
+  can still shorten it. Check `ds4: draft feedback` and measure accepted
+  tokens per verification as well as end-to-end throughput.
+
+For the precision experiment, use the matching original Flash DSpark GGUF
+with MXFP4 routed experts. Keep the existing dense tensors and trunk. Use
+a fresh output directory and separate caches for each layout.
+
+```bash
+python3 engine/tools/ds4/drafter_overlay.py "$PACK" "$GGUF" "$OUT" --blocks 0
+maya-ds4 --pack "$OUT" --pack-info
+```
+
+Omit `--blocks 0` for all three blocks. Both source files must stay mounted.
+Pack inspection checks metadata only. Verify residency, both GPU memory
+margins and actual acceptance before making any performance claim. Keep
+the original pack for rollback. Compare warm ABBA runs after at least
+65 seconds per arm, using identical token traces at 8k, 32k and 64k,
+solo and paired, separating thinking, coding and lookup-heavy traffic.
+Keep cold-start figures separate. Unset the experimental switches and
+restore the original pack and placement to return to the control.

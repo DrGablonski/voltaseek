@@ -2545,6 +2545,14 @@ struct Model::Impl {
             };
             lane_balance = toggle("DS4_LANE_BALANCE");
             lane_hot = toggle("DS4_LANE_GRAPH_HOT");
+#if !defined(MAYA_USE_HIP)
+            // Split keys include the tune generation. Retire inaccessible entries
+            // here, including when enabling the four-slot cap after a larger run.
+            if (lane_hot) for (auto& w : gwins) if (w.key.split) {
+                drop_graph(w);
+                ++st.lane_graph_evictions;
+            }
+#endif
             if (lane_session) {
                 const bool move = iq_override("DS4_LANE_MIGRATE") < 0
                     ? !ds4_env("DS4_LANE_MIGRATE") || lane_flag("DS4_LANE_MIGRATE")
@@ -28520,6 +28528,9 @@ struct Model::Impl {
         return ((size_t) di * g.nl + il) * 2 + side;
     }
 
+    // Each rank prepares one post at a time. graphs_refill copies parameters
+    // into the executable before returning, so only the capture must persist.
+    std::array<graphs::Journal, 2> lane_refill;
     bool lane_graph_member(GraphWin& w, bool hit, int di, int64_t p0, int T, std::string& err) {
         Dev& d = devs[(size_t) di];
         CK(cudaSetDevice(d.id));
@@ -28533,6 +28544,7 @@ struct Model::Impl {
         const bool qp = d.q_fin_on;
         const Finish q = d.q_fin;
         const auto& wp = wplan;
+        const bool compact = lane_hot || (lane_test_cut && lane_flag("DS4_LANE_GRAPH_HOT"));
         const auto post = [&](int il, int side, unsigned generation) -> bool {
             const size_t i = lane_index(di, il, side);
             GraphMem& m = w.mem[i];
@@ -28541,12 +28553,13 @@ struct Model::Impl {
             const int64_t start = wp.nrow ? wp.rpos[part.row] : p0 + part.row;
             LaneRows view(d, part.row, g.dim, g.hc, topk_stride(), cand_stride());
             d.ar_seq = generation - 1;
-            m.jr.clear();
+            auto& journal = hit && compact ? lane_refill[di] : m.jr;
+            journal.clear();
             if (!hit) {
                 CK(cudaStreamBeginCapture(d.st, cudaStreamCaptureModeThreadLocal));
                 graphs::t_nodes = &m.node;
             }
-            graphs::t_journal = &m.jr;
+            graphs::t_journal = &journal;
             graphs::t_mode = hit ? graphs::Mode::kFill : graphs::Mode::kCapture;
             const bool ok = layer(L[(size_t) il], d.mi, start, part.n, wp, err, &part, &w.pending[i]);
             graphs::t_mode = graphs::Mode::kEager;
@@ -28558,12 +28571,17 @@ struct Model::Impl {
             }
             const unsigned seq = side ? wp.seq_b[il] : wp.seq[il];
             const unsigned* wait = !d.mi && seq ? &resps[seq % kRing].seq : nullptr;
-            if (!ok || d.ar_seq != generation || m.jr.bad || m.jr.e.empty() ||
+            if (!ok || d.ar_seq != generation || journal.bad || journal.e.empty() ||
                 w.pending[i].wait_val != seq || w.pending[i].wait_ptr != wait) return false;
-            if (hit) return m.x && graphs_refill(m, m.jr, true);
+            if (hit) return m.x && graphs_refill(m, journal, true);
             if (!m.g || m.node.empty()) return false;
-            m.cap = std::move(m.jr.e);
-            m.capa = std::move(m.jr.a);
+            m.cap = std::move(journal.e);
+            m.capa = std::move(journal.a);
+            if (compact) {
+                m.cap.shrink_to_fit();
+                m.capa.shrink_to_fit();
+                m.node.shrink_to_fit();
+            }
             if (!graphs_match(m)) return false;
             CK(cudaGraphInstantiateWithFlags(&m.x, m.g, 0));
             return true;
@@ -28607,11 +28625,11 @@ struct Model::Impl {
         for (int il = 0; il < g.nl; ++il)
             key.layer(L[(size_t) il].ratio, pa, pb, wp.seq[il] != 0);
         GraphWin* w = nullptr;
-        if (lane_hot && !admission.admit(key)) {
+        for (auto& b : gwins) if (b.key == key) { w = &b; break; }
+        if (lane_hot && !admission.admit(key, w != nullptr)) {
             lane_skip = true;
             return nullptr;
         }
-        for (auto& b : gwins) if (b.key == key) { w = &b; break; }
         hit = w != nullptr;
         if (!hit) {
             w = &new_graph(true);

@@ -55,7 +55,7 @@ struct Admission {
     struct Entry {
         ds4_lane_pipe::GraphKey key{};
         uint64_t stamp = 0;
-        unsigned visits = 0;
+        uint64_t visits = 0, last_attempt = 0;
         Cost eager, replay;
         bool allow() const {
             if (visits < 3 || visits % 16 == 0) return false;
@@ -66,7 +66,7 @@ struct Admission {
     std::array<Entry, 64> entries{};
     uint64_t clock = 0;
     Entry* current = nullptr;
-    bool admit(const ds4_lane_pipe::GraphKey& key) {
+    bool admit(const ds4_lane_pipe::GraphKey& key, bool resident) {
         Entry* victim = &entries[0];
         for (auto& e : entries) {
             if (e.stamp && e.key == key) { victim = &e; break; }
@@ -79,7 +79,13 @@ struct Admission {
         current = victim;
         victim->stamp = ++clock;
         ++victim->visits;
-        return victim->allow();
+        if (!victim->allow()) return false;
+        // A fast replay is cheap, but repeated recapture after eviction is not.
+        if (!resident) {
+            if (victim->last_attempt && victim->visits - victim->last_attempt < 8) return false;
+            victim->last_attempt = victim->visits;
+        }
+        return true;
     }
     void finish(bool replay, bool eager, double elapsed) {
         if (current && (replay || eager)) (replay ? current->replay : current->eager).add(elapsed);

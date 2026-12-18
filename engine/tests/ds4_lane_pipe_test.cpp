@@ -120,21 +120,28 @@ static void adaptive() {
     key.layer(4,64,67,true);
     int eager = 0, hits = 0;
     for (int i = 0; i < 96; ++i) {
-        bool on = a.admit(key);
+        bool on = a.admit(key, true);
         if (on) ++hits; else ++eager;
         a.finish(on, !on, on ? 105 : 90);
     }
     REQUIRE(hits >= 4 && eager > 60);
     ++key.tune;
-    REQUIRE(!a.admit(key));
+    REQUIRE(!a.admit(key, true));
     a.finish(false, false, 500);
-    REQUIRE(!a.admit(key));
+    REQUIRE(!a.admit(key, true));
     a.finish(false, true, 80);
-    REQUIRE(a.admit(key));
+    REQUIRE(a.admit(key, true));
     REQUIRE(a.current->eager.samples == 1 && a.current->replay.samples == 0);
-    for (int i = 2; i < 90; ++i) { key.tune = i; REQUIRE(!a.admit(key)); }
+    for (int i = 2; i < 90; ++i) { key.tune = i; REQUIRE(!a.admit(key, true)); }
     key.tune = 1;
-    REQUIRE(!a.admit(key));
+    REQUIRE(!a.admit(key, true));
+    Admission churn;
+    for (int i = 1; i <= 11; ++i) {
+        const bool resident = i == 4;
+        bool on = churn.admit(key, resident);
+        REQUIRE(on == (i == 3 || resident || i == 11));
+        churn.finish(on && resident, !on, 100);
+    }
     Horizon h;
     h.observe(0,0);
     REQUIRE(h.rounds == 0 && h.limit(10) == 10);
