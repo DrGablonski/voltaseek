@@ -189,7 +189,8 @@ private:
         gh_[base + (size_t) bucket(n)].fetch_add(1, std::memory_order_relaxed);
         if (c.k > 0) ch_[base + (size_t) bucket((int) c.k)].fetch_sub(1, std::memory_order_relaxed);
         ch_[base + (size_t) bucket((int) ++c.k)].fetch_add(1, std::memory_order_relaxed);
-        const uint32_t prev = last_[i].exchange(c.idx, std::memory_order_relaxed);
+        uint32_t prev = last_[i].load(std::memory_order_relaxed);
+        while (prev < c.idx && !last_[i].compare_exchange_weak(prev, c.idx, std::memory_order_relaxed)) {}
         const uint32_t d = prev == 0 ? 0 : c.idx > prev ? c.idx - prev : 1;
         const int b = prev == 0 ? 4 : d <= 1 ? 0 : d <= 4 ? 1 : d <= 16 ? 2 : 3;
         rh_[(size_t) il * kReuse + (size_t) b].fetch_add(1, std::memory_order_relaxed);
