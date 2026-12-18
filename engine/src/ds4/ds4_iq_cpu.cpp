@@ -67,6 +67,25 @@ void iq_cpu_switches(int lut, int fast) {
     live_iq1_lut.store(lut, std::memory_order_relaxed);
     live_iq2_fast.store(fast, std::memory_order_relaxed);
 }
+// Live switches for the in-process A/B benches (ds4_lane_bench --replay): one line a switch below, name -> its override.
+namespace {
+struct LiveSwitch {
+    const char* name;
+    std::atomic<int>* live;
+};
+const LiveSwitch kLive[] = {{"iq1_lut", &live_iq1_lut}, {"iq2_fast", &live_iq2_fast}};
+}  // namespace
+bool iq_cpu_live_set(const char* name, int value) {
+    if (name == nullptr || value < -1 || value > 1) return false;
+    for (const LiveSwitch& l : kLive)
+        if (std::strcmp(name, l.name) == 0) {
+            l.live->store(value, std::memory_order_relaxed);
+            return true;
+        }
+    return false;
+}
+int iq_cpu_live_count() { return (int) (sizeof kLive / sizeof kLive[0]); }
+const char* iq_cpu_live_name(int i) { return i >= 0 && i < iq_cpu_live_count() ? kLive[i].name : nullptr; }
 bool iq_cpu_iq1_lut_enabled() {
     static const bool env = iq_switch("MAYA_DS4_IQ1_LUT", "DS4_IQ1_LUT");
     const int live = live_iq1_lut.load(std::memory_order_relaxed);

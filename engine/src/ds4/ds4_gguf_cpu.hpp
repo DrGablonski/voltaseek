@@ -112,6 +112,11 @@ void iq_cpu_q4x16_down(const IqCpu& f, const uint8_t* down, const void* const* h
                        int r1);
 /// Decode experiments. -1 restores the environment, 0/1 override at request boundaries.
 void iq_cpu_switches(int lut, int fast);
+/// One live switch by name ("iq1_lut", "iq2_fast"; a new one is a line in ds4_iq_cpu.cpp's kLive): value -1 = back to its
+/// environment switch, 0 / 1 force it; false for an unknown name or value.  For in-process A/B benches (not the engine).
+bool iq_cpu_live_set(const char* name, int value);
+int iq_cpu_live_count();
+const char* iq_cpu_live_name(int i);   // (the registry's names, 0 <= i < iq_cpu_live_count())
 bool iq_cpu_iq1_lut_enabled();
 bool iq_cpu_iq2_fast_enabled();
 bool iq_cpu_iq2_fast_ok(int type);
