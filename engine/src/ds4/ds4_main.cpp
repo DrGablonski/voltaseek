@@ -29,6 +29,7 @@
 #include "ds4_opt15.hpp"
 #include "ds4_evt.hpp"
 #include "ds4_lane_bench.hpp"
+#include "ds4_adaptive.hpp"
 #include "ds4_logprobs.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_gguf.cuh"       // (--pack-info: the types the kernels take, asked of them)
@@ -567,6 +568,21 @@ static double warm_reset_env() {   // (DS4_DRAFT_WARM_RESET from the environment
     }();
     return v;
 }
+struct DraftFeedback {
+    ds4_adaptive::Horizon phase[2];
+    bool enabled = false;
+    void start(maya::ds4::Model& m) {
+        const char* v = ds4_env("DS4_DRAFT_FEEDBACK");
+        enabled = m.live_knob("MAYA_DS4_DRAFT_FEEDBACK", v && !std::strcmp(v, "1") ? 1 : 0) == 1;
+    }
+    ds4_adaptive::Horizon* get(bool thinking) { return enabled ? &phase[thinking ? 1 : 0] : nullptr; }
+    void report(long long rid) const {
+        if (enabled)
+            std::fprintf(stderr, "ds4: draft feedback rid=%lld capped=%u probes=%u answer_rounds=%d think_rounds=%d\n",
+                         rid, phase[0].limited + phase[1].limited, phase[0].probes + phase[1].probes,
+                         phase[0].rounds, phase[1].rounds);
+    }
+};
 struct DraftCost {
     maya::spec::DraftPolicy alone;                 // a request alone (and the drafter's acceptance table for all)
     std::vector<maya::spec::DraftPolicy> shared;   // --parallel: steps of n requests at [n - 2], by their rows in all
@@ -667,7 +683,7 @@ struct SoloStats {
 bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, float temperature, float top_p, int top_k,
            float min_p, unsigned long long seed, unsigned long long& counter, std::vector<int>& out, int& offered,
            int& accepted, std::string& err, float cum_min = -1.0f, Lookup* lk = nullptr, DraftCost* dc = nullptr,
-           SoloStats::Phase* stats = nullptr) {
+           SoloStats::Phase* stats = nullptr, ds4_adaptive::Horizon* feedback = nullptr) {
     out.clear();
     offered = accepted = 0;
     const double t0 = now_ms();
@@ -679,6 +695,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         bool head = false, chain = false;
     } prune;
     const auto done = [&](int ds_off = 0, int ds_acc = 0) {
+        if (feedback) feedback->observe(ds_off, ds_acc);
         if (stats) {
             stats->round_ms += now_ms() - t0;
             ++stats->rounds;
@@ -742,7 +759,9 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         // running product), the plain cut the product too
         const bool dc_win = dc != nullptr && cum_min < 0;
         if (!dc_win && cum_min < 0) cum_min = dspark_cum_default();
-        const int max_n = dc_win ? std::min(room - 1, maya::spec::DraftPolicy::kMaxT - 1) : room - 1;
+        int max_n = dc_win ? std::min(room - 1, maya::spec::DraftPolicy::kMaxT - 1) : room - 1;
+        // Decide before drawing any proposal. The existing cost/confidence policy may shrink this further.
+        if (feedback) max_n = feedback->limit(max_n);
         maya::ds4::Model::DraftTail need_more;
         // An optimistic bound across both possible blocks. Only the solo
         // cost policy can certify this cut. Keep full drafts for --spec-eval.
@@ -770,6 +789,10 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         if (!m.draft(tok, drafts, conf, err, temperature, top_p, top_k, min_p, seed, counter, max_n, conf_min,
                      dc_win ? 0.0f : cum_min, argmax ? 1 : 0, need_more))
             return false;
+        if (feedback && (int) drafts.size() > max_n) {
+            drafts.resize((size_t) max_n);
+            conf.resize((size_t) max_n);
+        }
         if (lk || stats) draft_ms = now_ms() - td;
         if (lk) lk->draft_ms = lk->draft_ms > 0.0 ? 0.9 * lk->draft_ms + 0.1 * draft_ms : draft_ms;
         const int made = (int) drafts.size();
@@ -2591,6 +2614,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const char* finish = "length";
         const long long limit = r.max_new > 0 ? r.max_new : m.max_context() - (long long) r.ids.size();
         SoloStats solo;
+        DraftFeedback feedback;
+        feedback.start(m);
         long long d_off = 0, d_acc = 0;
         bool cool = false;
         if (dump_prefix != nullptr) {
@@ -2667,7 +2692,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (lk != nullptr) lk->trust_req = r.trust;
                 if (!round(m, tok, room, try_spec, r.conf >= 0 ? r.conf : conf_min, r.temperature, r.top_p, r.top_k,
                            r.min_p, r.seed, counter, got,
-                           off, acc, err, r.cum, r.lookup == 0 ? nullptr : lk, dc, solo.phase(in_think))) {
+                           off, acc, err, r.cum, r.lookup == 0 ? nullptr : lk, dc, solo.phase(in_think), feedback.get(in_think))) {
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
                     fault_why = err + " - after " + std::to_string(produced) + " tokens, at position " +
                                 std::to_string(m.pos()) + " of a " + std::to_string(m.max_context()) +
@@ -2755,6 +2780,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                      s.experts > s0.experts ? 100.0 * (double) (s.cpu_experts - s0.cpu_experts) / (double) (s.experts - s0.experts)
                                             : 0.0);
         solo.print(r.rid);
+        feedback.report(r.rid);
         if (d_off > 0) std::fprintf(stderr, "maya ds4 serve: drafts %lld of %lld kept (DSpark %lld of %lld); %s\n",
                                     d_acc, d_off, d_acc - lk_a, d_off - lk_o, per_position(s_dec, s).c_str());
         if (!m.pool_line().empty()) std::fprintf(stderr, "maya ds4 serve: %s\n", m.pool_line().c_str());
@@ -2809,6 +2835,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             double t1 = 0;
             maya::ds4::Stats sd;
             SoloStats solo;
+            DraftFeedback feedback;
             long long produced = 0, limit = 0, d_off = 0, d_acc = 0;
             long long lk_off = 0, lk_acc = 0, lk_win = 0;   // (the prompt lookup's own rounds/drafts, #590's split)
             // DS4_LOOKUP_PER_SLOT (Lookup, above): its own suffix drafter - its conversation's tokens and every token
@@ -3081,6 +3108,18 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 // the CPU lane's experts, the routing sync, the drafter, the verify windows - per round, over the
                 // request's decode (the engine's: another conversation decoding beside it counts too)
                 const double rounds = std::max(1.0, (double) (se.drafts_rounds - a.sd.drafts_rounds));
+                if (se.lane_pipe_solo != a.sd.lane_pipe_solo || se.lane_pipe_pairs != a.sd.lane_pipe_pairs)
+                    std::fprintf(stderr, "ds4: split rid=%lld shifted=%lld captures=%lld hits=%lld pair_hits=%lld "
+                                 "skips=%lld evictions=%lld invalidations=%lld fallbacks=%lld post_swap=%lld\n",
+                                 a.r.rid, (long long)(se.lane_shifted-a.sd.lane_shifted),
+                                 (long long)(se.lane_graph_captures-a.sd.lane_graph_captures),
+                                 (long long)(se.lane_graph_replays-a.sd.lane_graph_replays),
+                                 (long long)(se.lane_graph_pairs-a.sd.lane_graph_pairs),
+                                 (long long)(se.lane_graph_skips-a.sd.lane_graph_skips),
+                                 (long long)(se.lane_graph_evictions-a.sd.lane_graph_evictions),
+                                 (long long)(se.lane_graph_invalidations-a.sd.lane_graph_invalidations),
+                                 (long long)(se.lane_graph_fallbacks-a.sd.lane_graph_fallbacks),
+                                 (long long)(se.lane_post_swap-a.sd.lane_post_swap));
                 const long long ex = (long long) (se.experts - a.sd.experts);
                 const long long cx = (long long) (se.cpu_experts - a.sd.cpu_experts);
                 std::fprintf(stderr, "maya ds4 serve: anatomy rid=%lld rounds=%.0f wall_ms=%.1f cpu_lane_ms=%.2f "
@@ -3096,6 +3135,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                              se.lane_rows > a.sd.lane_rows ? 100.0 * (double) (se.lane_rc_dn - a.sd.lane_rc_dn) / (double) (se.lane_rows - a.sd.lane_rows) : 0.0,
                              acts.size());
             }
+            a.feedback.report(a.r.rid);
             release(a);
         };
         // its prompt read: its first token picked, and it writes from the next turn on
@@ -3104,6 +3144,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             a.reading = false;
             a.t1 = now_ms();
             a.sd = m.stats();
+            a.feedback.start(m);
             a.limit = a.r.max_new > 0 ? a.r.max_new : m.max_context() - (long long) a.r.ids.size();
             a.in_think = a.r.think_budget > 0 && a.r.think_end >= 0;
             penalties(a.r);
@@ -3509,7 +3550,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 const long long lw0 = L ? L->windows : 0, lo0 = L ? L->offered : 0, la0 = L ? L->accepted : 0;
                 const bool round_ok = round(m, a.tok, room, try_spec, a.r.conf >= 0 ? a.r.conf : conf_min, a.r.temperature,
                                             a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err,
-                                            a.r.cum, L, dc, a.solo.phase(a.in_think));
+                                            a.r.cum, L, dc, a.solo.phase(a.in_think), a.feedback.get(a.in_think));
                 if (L != nullptr) {
                     a.lkt += L->tally() - lkt0;
                     if (L->bound != nullptr) {   // (DS4_LOOKUP_PER_SLOT: the shared drafter back for the next round)
@@ -3637,6 +3678,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     const int room = rooms[(size_t) i];
                     std::vector<int>& d = drafts[(size_t) i];
                     const std::vector<float>& conf = confs[(size_t) i];
+                    if (auto* feedback = a.feedback.get(a.in_think))
+                        d.resize((size_t) feedback->limit((int) d.size()));
                     const float cmin = a.r.conf >= 0 ? a.r.conf : conf_min;
                     if (sp != nullptr && a.r.cum < 0) {
                         int n = 0;
@@ -3795,6 +3838,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                             }
                             stepped = i == nn - 1;   // (every verdict taken)
                             const int dk = ds_keep[(size_t) i], add = lk_add[(size_t) i];   // (DSpark's, the lookup's)
+                            if (auto* feedback = a.feedback.get(a.in_think))
+                                feedback->observe(dk, std::min(acc, dk));
                             if (dc != nullptr && dk > 0)
                                 dc->alone.observe_drafts(confs[(size_t) i].data(), dk, std::min(acc, dk));
                             if (add > 0) {   // (the lookup's drafts after DSpark's: its counters, the request's split)
@@ -5592,6 +5637,7 @@ int main(int argc, char** argv) {
 #endif
     maya::ds4::Model m;
     std::string err;
+    o.adaptive_serve = serve_mode;
     o.lookup = suffix_draft > 0 || lane_pipe_check;   // (its verify windows' buffers, with no drafter too)
     if (!m.load(o, err)) {
         std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());

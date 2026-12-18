@@ -1,3 +1,4 @@
+#include "ds4_adaptive.hpp"
 #include "ds4_lane_pipe.hpp"
 
 #include <algorithm>
@@ -93,7 +94,62 @@ static void graph_generations(int layers, unsigned start) {
     }
 }
 
+static void adaptive() {
+    using namespace ds4_adaptive;
+    for (int rows = 2; rows <= 16; ++rows) {
+        Balance policy;
+        const int center = (rows + 1) / 2;
+        for (int i = 0; i < 96; ++i) {
+            const int c = policy.choose(rows);
+            REQUIRE(0 < c && c < rows && std::abs(c - center) <= 1);
+            if (rows < 4) REQUIRE(c == center);
+            const auto left = lp::half(rows, nullptr, c, 0), right = lp::half(rows, nullptr, c, 1);
+            REQUIRE(left.n + right.n == rows && right.row == c && right.continuation);
+            policy.observe(rows, c, c == center - 1 ? 40 : 60);
+        }
+        if (rows >= 4) REQUIRE(policy.preferred == 1);
+    }
+    Balance flat;
+    for (int i = 0; i < 96; ++i) {
+        const int c = flat.choose(6);
+        flat.observe(6, c, c == 3 ? 100 : 98);
+    }
+    REQUIRE(flat.preferred == 0);
+    Admission a;
+    lp::GraphKey key{6,3,0,0,0,false,true,0,{}};
+    key.layer(4,64,67,true);
+    int eager = 0, hits = 0;
+    for (int i = 0; i < 96; ++i) {
+        bool on = a.admit(key);
+        if (on) ++hits; else ++eager;
+        a.finish(on, !on, on ? 105 : 90);
+    }
+    REQUIRE(hits >= 4 && eager > 60);
+    ++key.tune;
+    REQUIRE(!a.admit(key));
+    a.finish(false, false, 500);
+    REQUIRE(!a.admit(key));
+    a.finish(false, true, 80);
+    REQUIRE(a.admit(key));
+    REQUIRE(a.current->eager.samples == 1 && a.current->replay.samples == 0);
+    for (int i = 2; i < 90; ++i) { key.tune = i; REQUIRE(!a.admit(key)); }
+    key.tune = 1;
+    REQUIRE(!a.admit(key));
+    Horizon h;
+    h.observe(0,0);
+    REQUIRE(h.rounds == 0 && h.limit(10) == 10);
+    for (int i = 0; i < 8; ++i) h.observe(5,1);
+    REQUIRE(h.limit(10) == 2 && h.limit(1) == 1);
+    for (int i = 0; i < 8; ++i) h.observe(3,2);
+    REQUIRE(h.limit(10) == 10 && h.probes == 1);
+    h.observe(5,5);
+    REQUIRE(h.limit(10) == 5);
+    for (int i = 0; i < 7; ++i) h.observe(5,5);
+    REQUIRE(h.limit(10) == 10);
+}
+
 int main() {
+    adaptive();
     graph_keys();
     for (int n : {1, 2, 40, 64}) {
         graph_generations(n, 61);

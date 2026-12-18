@@ -14,6 +14,7 @@
 #include "ds4_model.hpp"
 #include "ds4_iq_stats.hpp"
 #include "ds4_lane_pipe.hpp"
+#include "ds4_adaptive.hpp"
 #include "ds4_borrow.hpp"
 #include "ds4_cache_swap.hpp"
 #include "ds4_cpu_exl3.hpp"
@@ -2059,6 +2060,24 @@ struct Model::Impl {
     bool lane_eager = false;   // resident bench control, retain graph cache
     bool lane_refuse = false;  // lane_pipe_check only, reject a fully refilled rank before dispatch
     int lane_min_rows = 2;
+    static bool lane_flag(const char* name) {
+        const char* v = ds4_env(name);
+        return v && !std::strcmp(v, "1");
+    }
+    bool lane_session = false, lane_move = true, lane_balance = false, lane_hot = false;
+    bool lane_skip = false, lane_hit = false;
+    int lane_test_cut = 0;
+    ds4_adaptive::Balance lane_cost[3][17]{};
+    ds4_adaptive::Admission admission;
+    static int lane_band(int64_t pos) { return pos < 8192 ? 0 : pos < 32768 ? 1 : 2; }
+    void lane_finish(int T, int64_t pos, const WinPlan& plan, double elapsed) {
+        if (!plan.lane_cut) return;
+        if (lane_balance && !plan.nrow && T >= 4 && T <= 16) {
+            lane_cost[lane_band(pos)][T].observe(T, plan.lane_cut, elapsed);
+            st.lane_shifted += plan.lane_cut != (T + 1) / 2;
+        }
+        if (lane_hot) admission.finish(lane_hit, lane_skip, elapsed);
+    }
     bool lane_pipe_said = false;
     std::thread service;
     std::atomic<bool> quit{false};
@@ -2519,6 +2538,22 @@ struct Model::Impl {
             return it->second == "1" ? 1 : 0;
         };
         gg::iq_cpu_switches(iq_override("DS4_IQ1_LUT"), iq_override("DS4_IQ2_FAST"));
+        if (o.adaptive_serve) {
+            auto toggle = [&](const char* name) {
+                const int v = iq_override(name);
+                return v < 0 ? lane_flag(name) : v != 0;
+            };
+            lane_balance = toggle("DS4_LANE_BALANCE");
+            lane_hot = toggle("DS4_LANE_GRAPH_HOT");
+            if (lane_session) {
+                const bool move = iq_override("DS4_LANE_MIGRATE") < 0
+                    ? !ds4_env("DS4_LANE_MIGRATE") || lane_flag("DS4_LANE_MIGRATE")
+                    : toggle("DS4_LANE_MIGRATE");
+                if (lane_move && !move) cache_drain();
+                lane_move = move;
+            }
+            for (auto& band : lane_cost) for (auto& item : band) item = {};
+        }
         yoco_min_live.store(yoco_min_new);
         iq_every.store(iq_new, std::memory_order_relaxed);
         settle_ms_live.store(settle_new);
@@ -4816,6 +4851,22 @@ struct Model::Impl {
     // ---- loading
     bool load(const Options& opt, std::string& err) {
         o = opt;
+        lane_session = o.adaptive_serve && lane_flag("DS4_LANE_SESSION");
+        lane_balance = o.adaptive_serve && lane_flag("DS4_LANE_BALANCE");
+        lane_hot = o.adaptive_serve && lane_flag("DS4_LANE_GRAPH_HOT");
+        if (lane_session) {
+            if (!o.expert_cache || !lane_graphs || lane_pipe != 1 || !lane_flag("DS4_GRAPHS")) {
+                err = "DS4_LANE_SESSION needs expert cache, split pipeline and both graph switches";
+                return false;
+            }
+            lane_move = !ds4_env("DS4_LANE_MIGRATE") || lane_flag("DS4_LANE_MIGRATE");
+            if (!ds4_env("DS4_SESSION_SWAP")) ss_on = 1;
+            if (!ds4_env("DS4_SESSION_SWAP_PREFILL")) ss_prefill = 1;
+            if (!ss_on) {
+                err = "DS4_LANE_SESSION conflicts with disabled DS4_SESSION_SWAP";
+                return false;
+            }
+        }
         const double t0 = now_ms();
         // the pool: a part server runs the trunk's layers from part_from on (the others never touched here)
         if (o.part_from > 0) {
@@ -16022,7 +16073,7 @@ struct Model::Impl {
     // stays pending and lands at a later tick, as any other; a failed one is discarded there (the active experts as
     // they were).  The same moves, spares and tables as the windows' ticks: every invariant theirs
     void session_burst() {
-        if (!ss_on || ss_burst <= 0 || ss_ms <= 0.0f || !o.expert_cache || cache_ths.empty() || lent || lend_broken ||
+        if ((lane_session && !lane_move) || !ss_on || ss_burst <= 0 || ss_ms <= 0.0f || !o.expert_cache || cache_ths.empty() || lent || lend_broken ||
             lend_held.load(std::memory_order_relaxed) || part_link() || quit.load())
             return;
         ss_say();
@@ -16250,6 +16301,12 @@ struct Model::Impl {
     // the next moves: per layer the hottest CPU-lane expert the windows used, in place of the coldest VRAM one (and of
     // the RAM tier's coldest)
     void cache_queue() {
+        // Keep the worker pool and its allocations. Freeze new moves at the
+        // request boundary without reverting already published placements.
+        if (lane_session && !lane_move) {
+            for (auto& layer : L) layer.cpu_hits.clear();
+            return;
+        }
         bool queued = false, rqueued = false;
         for (Layer& l : L) {
             if (l.cpu_hits.empty()) continue;
@@ -27013,7 +27070,11 @@ struct Model::Impl {
         wp.vl = 0;
         for (int t = 0; t < T && !imgs.empty() && wp.nrow == 0; ++t)
             if (in_image(p0 + t)) wp.vl |= 1u << t;
-        const int cut = lane_pipe_cut(T, wp);
+        int cut = lane_pipe_cut(T, wp);
+        if (cut && !wp.nrow && lane_pipe == 1 && T >= 4 && T <= 16) {
+            if (lane_test_cut) cut = lane_test_cut;
+            else if (lane_balance) cut = lane_cost[lane_band(p0)][T].choose(T);
+        }
         wp.lane_cut = lane_pipe == 1 ? cut : 0;
         if (cut && !lane_pipe_said) {
             std::fprintf(stderr, "ds4: DS4_LANE_PIPE=%s active, first window %d + %d rows\n",
@@ -27223,7 +27284,10 @@ struct Model::Impl {
         CK(cudaStreamSynchronize(d.st));
         st.head_ms += now_ms() - th;
         prof_collect(false);
-        if (wplan.lane_cut) ++st.lane_pipe_solo;
+        if (wplan.lane_cut) {
+            ++st.lane_pipe_solo;
+            lane_finish(T, p0, wplan, now_ms() - tl);
+        }
         pos += T;
         st.tokens += T;
         cache_tick(T);
@@ -27333,6 +27397,7 @@ struct Model::Impl {
         // Unsplit: one graph per device. Split: [device][layer][side],
         // with each combine's current pointers rebuilt on every fill.
         std::vector<GraphMem> mem;
+        int64_t last_swaps = 0;
         ds4_lane_pipe::GraphKey key{};
         std::vector<x3::WinArgs> pending;
         uint64_t used = 0;
@@ -27403,7 +27468,20 @@ struct Model::Impl {
 
     // Split and ordinary windows share GRAPHS_WINS. Reuse an empty slot
     // after a failed capture, otherwise age both kinds together when opted in.
-    GraphWin& new_graph() {
+    GraphWin& new_graph(bool split = false) {
+        if (split && lane_hot) {
+            int resident = 0;
+            GraphWin* oldest = nullptr;
+            for (auto& w : gwins) if (w.key.split) {
+                ++resident;
+                if (!oldest || w.used < oldest->used) oldest = &w;
+            }
+            if (resident >= 4 && oldest) {
+                ++st.lane_graph_evictions;
+                drop_graph(*oldest);
+                return *oldest;
+            }
+        }
         for (auto& w : gwins) if (w.mem.empty()) return w;
         if (gwins.size() < (size_t) graphs_wins_max()) {
             gwins.emplace_back();
@@ -28324,9 +28402,12 @@ struct Model::Impl {
         win_now.store(wplan.win, std::memory_order_release);
 #if !defined(MAYA_USE_HIP)
         bool hit = false;
+        lane_hit = lane_skip = false;
+        admission.current = nullptr;
         if (wplan.lane_cut && lane_graphs && !lane_eager) {
             lane_active = prepare_lane_graphs(p0, T, hit);
-            if (!lane_active) ++st.lane_graph_fallbacks;
+            if (lane_skip) ++st.lane_graph_skips;
+            else if (!lane_active) ++st.lane_graph_fallbacks;
         }
 #endif
         std::vector<std::string> errs(devs.size());
@@ -28351,6 +28432,12 @@ struct Model::Impl {
 #if !defined(MAYA_USE_HIP)
         if (lane_active) {
             const auto count = lane_active->mem.size();
+            lane_hit = hit;
+            // Each graph binds the stable vram_tab, not a particular entry.
+            // lane_graph_member joins both device streams before refreshing
+            // parameters, including tick_flush updates since its last use.
+            if (hit && lane_session && lane_active->last_swaps != st.swaps) ++st.lane_post_swap;
+            lane_active->last_swaps = st.swaps;
             lane_active = nullptr;
             graphs_launched += (unsigned) count;
             st.lane_graph_launches += count;
@@ -28520,10 +28607,14 @@ struct Model::Impl {
         for (int il = 0; il < g.nl; ++il)
             key.layer(L[(size_t) il].ratio, pa, pb, wp.seq[il] != 0);
         GraphWin* w = nullptr;
+        if (lane_hot && !admission.admit(key)) {
+            lane_skip = true;
+            return nullptr;
+        }
         for (auto& b : gwins) if (b.key == key) { w = &b; break; }
         hit = w != nullptr;
         if (!hit) {
-            w = &new_graph();
+            w = &new_graph(true);
             w->key = std::move(key);
             w->mem.resize(4 * g.nl);
             w->pending.resize(w->mem.size());
@@ -30571,6 +30662,7 @@ struct Model::Impl {
             for (int i = 0; i < n; ++i) sqs[(size_t) sv[i]].pos += lens[i];
             st.tokens += T;
             if (wp.lane_cut && n == 2) ++st.lane_pipe_pairs;
+            if (wp.lane_cut) lane_finish(T, wp.rpos[0], wp, now_ms() - tl);
             const double ht_tick_start = host_timing ? now_ms() : 0;
             cache_tick(T);
             if (host_timing) ht_tick = now_ms() - ht_tick_start;
@@ -31374,7 +31466,7 @@ bool Model::lane_pipe_check(std::string& err) {
         Impl& p;
         int mode;
         bool graphs;
-        ~Restore() { p.lane_pipe = mode; p.lane_refuse = false; p.graphs_arm(graphs); }
+        ~Restore() { p.lane_test_cut = 0; p.lane_pipe = mode; p.lane_refuse = false; p.graphs_arm(graphs); }
     } restore{p, p.lane_pipe, p.graphs_armed};
     const auto before = p.st;
     graphs_arm(false);
@@ -31396,76 +31488,81 @@ bool Model::lane_pipe_check(std::string& err) {
     };
     int cases = 0, rows = 0;
     for (int n = 2; n <= kWin; ++n) {
-        const int boundary = ds4_lane_pipe::cut(n, nullptr);
-        for (int keep = 1; keep <= n; ++keep) {
-            if (keep != 1 && keep != boundary && keep != n - 1 && keep != n) continue;
-            std::vector<int> drafts(greedy.begin(), greedy.begin() + n - 1);
-            if (keep < n) drafts[keep - 1] = (drafts[keep - 1] + 1) % vocab();
-            Result result[2];
-            // Compare against the unsplit state on first use and a real
-            // cache hit. Once, force a refusal after both ranks prepared,
-            // then require a fresh capture and another successful replay.
-            const int passes = !p.lane_graphs ? 2 : n == kWin && keep == n ? 6 : 3;
-            for (int pass = 0; pass < passes; ++pass) {
-                const int mode = pass > 0;
-                // Seed writes can outlive the head on another GPU. Order
-                // them before slot_load's default-stream copies, then
-                // finish those copies before the non-blocking streams read.
-                for (const Dev& d : p.devs) {
-                    CK(cudaSetDevice(d.id));
-                    CK(cudaStreamSynchronize(d.st));
-                }
-                if (!slot_load(slot.data(), slot.size(), start, err)) return false;
-                for (const Dev& d : p.devs) {
-                    CK(cudaSetDevice(d.id));
-                    CK(cudaStreamSynchronize(nullptr));
-                }
-                p.lane_pipe = mode;
-                p.lane_refuse = pass == 3;
-                p.graphs_armed = mode && p.lane_graphs;
-                const auto prev = p.st;
-                Result& r = result[mode];
-                if (!verify(y, drafts, 0, 1, 0, 0, 0, 0, r.accepted, r.next, err)) return false;
-                p.graphs_armed = false;
-                p.lane_refuse = false;
-                if (mode && p.lane_graphs) {
-                    const bool captured = p.st.lane_graph_captures == prev.lane_graph_captures + 1;
-                    const bool replayed = p.st.lane_graph_replays == prev.lane_graph_replays + 1;
-                    const bool refused = p.st.lane_graph_invalidations == prev.lane_graph_invalidations + 1 &&
-                                         p.st.lane_graph_fallbacks == prev.lane_graph_fallbacks + 1;
-                    if (!(pass == 3 ? refused : pass == 4 ? captured : pass == 1 ? captured || replayed : replayed)) {
-                        err = "missing split graph coverage at width " + std::to_string(n) +
-                              ", pass " + std::to_string(pass) + " (check prompt length, GRAPHS and COPY_IDLE)";
+        const int center = ds4_lane_pipe::cut(n, nullptr);
+        const int radius = n >= 4 && Impl::lane_flag("DS4_LANE_BALANCE") ? 1 : 0;
+        for (int shift = -radius; shift <= radius; ++shift) {
+            const int boundary = center + shift;
+            p.lane_test_cut = boundary;
+            for (int keep = 1; keep <= n; ++keep) {
+                if (keep != 1 && keep != boundary && keep != n - 1 && keep != n) continue;
+                std::vector<int> drafts(greedy.begin(), greedy.begin() + n - 1);
+                if (keep < n) drafts[keep - 1] = (drafts[keep - 1] + 1) % vocab();
+                Result result[2];
+                // Compare against the unsplit state on first use and a real
+                // cache hit. Once, force a refusal after both ranks prepared,
+                // then require a fresh capture and another successful replay.
+                const int passes = !p.lane_graphs ? 2 : n == kWin && keep == n && !shift ? 6 : 3;
+                for (int pass = 0; pass < passes; ++pass) {
+                    const int mode = pass > 0;
+                    // Seed writes can outlive the head on another GPU. Order
+                    // them before slot_load's default-stream copies, then
+                    // finish those copies before the non-blocking streams read.
+                    for (const Dev& d : p.devs) {
+                        CK(cudaSetDevice(d.id));
+                        CK(cudaStreamSynchronize(d.st));
+                    }
+                    if (!slot_load(slot.data(), slot.size(), start, err)) return false;
+                    for (const Dev& d : p.devs) {
+                        CK(cudaSetDevice(d.id));
+                        CK(cudaStreamSynchronize(nullptr));
+                    }
+                    p.lane_pipe = mode;
+                    p.lane_refuse = pass == 3;
+                    p.graphs_armed = mode && p.lane_graphs;
+                    const auto prev = p.st;
+                    Result& r = result[mode];
+                    if (!verify(y, drafts, 0, 1, 0, 0, 0, 0, r.accepted, r.next, err)) return false;
+                    p.graphs_armed = false;
+                    p.lane_refuse = false;
+                    if (mode && p.lane_graphs) {
+                        const bool captured = p.st.lane_graph_captures == prev.lane_graph_captures + 1;
+                        const bool replayed = p.st.lane_graph_replays == prev.lane_graph_replays + 1;
+                        const bool refused = p.st.lane_graph_invalidations == prev.lane_graph_invalidations + 1 &&
+                                             p.st.lane_graph_fallbacks == prev.lane_graph_fallbacks + 1;
+                        if (!(pass == 3 ? refused : pass == 4 ? captured : pass == 1 ? captured || replayed : replayed)) {
+                            err = "missing split graph coverage at width " + std::to_string(n) +
+                                  ", pass " + std::to_string(pass) + " (check prompt length, GRAPHS and COPY_IDLE)";
+                            return false;
+                        }
+                    }
+                    if (!!p.wplan.lane_cut != !!mode) {
+                        err = "requested schedule did not run (check TP2, GGUF and incompatible options)";
+                        return false;
+                    }
+                    if (!logits(r.rows) || r.rows.size() != (size_t) n * vocab() ||
+                        r.accepted != keep - 1 || pos() != start + keep || r.next < 0) {
+                        err = "unexpected verify result at width " + std::to_string(n) +
+                              ", keep " + std::to_string(keep) + ", mode " + std::to_string(mode);
+                        return false;
+                    }
+                    if (p.g.n_mtp > 0) {
+                        const size_t count = (size_t) n * p.g.d_targets.size() * p.g.dim;
+                        r.taps.assign(p.h_taps, p.h_taps + count);
+                    }
+                    if (!step(r.next, true, err) || !logits(r.after) || r.after.size() != (size_t) vocab()) return false;
+                    if (!mode) continue;
+                    if (result[0].next != result[1].next ||
+                        (!result[0].taps.empty() && std::memcmp(result[0].taps.data(), result[1].taps.data(),
+                                                               result[0].taps.size() * sizeof(float))) ||
+                        std::memcmp(result[0].rows.data(), result[1].rows.data(), result[0].rows.size() * sizeof(float)) ||
+                        std::memcmp(result[0].after.data(), result[1].after.data(), result[0].after.size() * sizeof(float))) {
+                        err = "logits, drafter taps or tokens differ at width " + std::to_string(n) + ", keep " + std::to_string(keep);
                         return false;
                     }
                 }
-                if (!!p.wplan.lane_cut != !!mode) {
-                    err = "requested schedule did not run (check TP2, GGUF and incompatible options)";
-                    return false;
-                }
-                if (!logits(r.rows) || r.rows.size() != (size_t) n * vocab() ||
-                    r.accepted != keep - 1 || pos() != start + keep || r.next < 0) {
-                    err = "unexpected verify result at width " + std::to_string(n) +
-                          ", keep " + std::to_string(keep) + ", mode " + std::to_string(mode);
-                    return false;
-                }
-                if (p.g.n_mtp > 0) {
-                    const size_t count = (size_t) n * p.g.d_targets.size() * p.g.dim;
-                    r.taps.assign(p.h_taps, p.h_taps + count);
-                }
-                if (!step(r.next, true, err) || !logits(r.after) || r.after.size() != (size_t) vocab()) return false;
-                if (!mode) continue;
-                if (result[0].next != result[1].next ||
-                    (!result[0].taps.empty() && std::memcmp(result[0].taps.data(), result[1].taps.data(),
-                                                           result[0].taps.size() * sizeof(float))) ||
-                    std::memcmp(result[0].rows.data(), result[1].rows.data(), result[0].rows.size() * sizeof(float)) ||
-                    std::memcmp(result[0].after.data(), result[1].after.data(), result[0].after.size() * sizeof(float))) {
-                    err = "logits, drafter taps or tokens differ at width " + std::to_string(n) + ", keep " + std::to_string(keep);
-                    return false;
-                }
+                ++cases;
+                rows += n + 1;
             }
-            ++cases;
-            rows += n + 1;
         }
     }
     if (p.lane_graphs)
