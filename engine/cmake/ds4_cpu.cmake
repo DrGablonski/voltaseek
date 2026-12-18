@@ -150,6 +150,9 @@ foreach(_fast 0 1)
   set_tests_properties(ds4_iq2_rows_fast${_fast} PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
                        ENVIRONMENT "DS4_IQ2_FAST=${_fast};DS4_Q4X_FAST=${_fast};DS4_IQ_OWN=1;DS4_IQ512=0;DS4_IQ_AVX2=1;DS4_Q4XV=0")
 endforeach()
+add_test(NAME ds4_iq2_rows_selective COMMAND ds4_iq2_rows_test)
+set_tests_properties(ds4_iq2_rows_selective PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
+                     ENVIRONMENT "DS4_IQ2_FAST=1;DS4_IQ2_SELECTIVE=1;DS4_IQ_OWN=1;DS4_IQ512=0;DS4_IQ_AVX2=1;DS4_Q4XV=0")
 add_executable(ds4_reader_cpus_test tests/ds4_reader_cpus_test.cpp)
 target_include_directories(ds4_reader_cpus_test PRIVATE src)
 add_test(NAME ds4_reader_cpus_test COMMAND ds4_reader_cpus_test)

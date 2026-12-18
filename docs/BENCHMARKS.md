@@ -186,6 +186,12 @@ precedence over the matching `DS4_...` variable. The two switches are independen
   across up to four tokens per pass and keeps one integer sum per token.
   It adds no stored weight copies. Existing q4x and q4x16 hits keep their
   kernels. Both experiments require first-use bit checks against ggml.
+* Set `MAYA_DS4_IQ2_SELECTIVE=1` at process startup to restrict IQ2_FAST to
+  IQ2_XXS with 1, 2, 4 or 8 tokens per expert and IQ2_XS with 2–4 tokens.
+  IQ2_S and other widths keep the old path. This opt-in Broadwell policy
+  leaves IQ2_FAST off until explicitly enabled. Without the restriction
+  IQ2_FAST retains its original coverage. Cached down rows are unchanged.
+  Dispatch and fast-row accounting use the same eligibility check.
 * In serve mode, set either switch in the `DS4_LIVE_TUNE` file for the next
   request boundary. The prefixed key wins within the file. Removing a key
   on reload restores its environment value. Switching the LUT on needs the

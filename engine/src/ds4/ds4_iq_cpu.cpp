@@ -78,6 +78,11 @@ bool iq_cpu_iq2_fast_enabled() {
     return live < 0 ? env : live != 0;
 }
 
+bool iq_cpu_iq2_selective() {
+    static const bool selective = iq_switch("MAYA_DS4_IQ2_SELECTIVE", "DS4_IQ2_SELECTIVE");
+    return selective;
+}
+
 #if defined(MAYA_NATIVE_EXPERTS)
 namespace kc = maya::kernels::cpu;
 namespace {
@@ -3111,10 +3116,21 @@ bool iq_cpu_iq2_fast_ok(int type) {
     return false;
 }
 
+bool iq_cpu_iq2_fast_use(int type, int nt) {
+    if (nt < 1 || nt > 16 || !iq_cpu_iq2_fast_enabled()) return false;
+    // Keep only widths that won on both Broadwell sockets in both independent runs.
+    if (iq_cpu_iq2_selective()) {
+        const bool xxs = type == GGML_TYPE_IQ2_XXS && (nt == 1 || nt == 2 || nt == 4 || nt == 8);
+        const bool xs = type == GGML_TYPE_IQ2_XS && nt >= 2 && nt <= 4;
+        if (!xxs && !xs) return false;
+    }
+    return iq_cpu_iq2_fast_ok(type);
+}
+
 void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
 #if defined(IQ_X86)
     if (r1 > r0 && nt > 0) {
-        if (nt <= 16 && iq_cpu_iq2_fast_enabled() && iq_cpu_iq2_fast_ok(f.td))
+        if (iq_cpu_iq2_fast_use(f.td, nt))
             return kc::iq2v::fast_down(f.td, down, f.d_row, f.n_ff, hq, nt, out, r0, r1);
         if (f.td == GGML_TYPE_IQ1_M && fast_iq1m_cfg().ok) {
             kc::iq1v::iq1m_down(down, f.d_row, f.n_ff, hq, nt, out, r0, r1, fast_iq1m_cfg().fma != 0);
@@ -3535,6 +3551,7 @@ void iq_cpu_q4x16_gate_up(const IqCpu&, const uint8_t*, const uint8_t*, const vo
                           int, float) {}
 void iq_cpu_q4x16_down(const IqCpu&, const uint8_t*, const void* const*, int, float* const*, int, int) {}
 bool iq_cpu_iq2_fast_ok(int) { return false; }
+bool iq_cpu_iq2_fast_use(int, int) { return false; }
 bool iq_cpu_iq1_lut_ok(int) { return false; }
 size_t iq_cpu_iq1_lut_row_bytes(int) { return 0; }
 void iq_cpu_iq1_lut_convert(const uint8_t*, size_t, int, int, uint8_t*) {}

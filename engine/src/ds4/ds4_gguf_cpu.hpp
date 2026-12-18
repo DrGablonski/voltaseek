@@ -115,6 +115,9 @@ void iq_cpu_switches(int lut, int fast);
 bool iq_cpu_iq1_lut_enabled();
 bool iq_cpu_iq2_fast_enabled();
 bool iq_cpu_iq2_fast_ok(int type);
+/// Restrict the IQ2_FAST switch to measured AVX2 wins. Shared by dispatch and lane accounting.
+bool iq_cpu_iq2_selective();
+bool iq_cpu_iq2_fast_use(int type, int nt);
 /// IQ1_S gate/up recode. Allocate row_bytes(n) * round_up(rows, 16).
 bool iq_cpu_iq1_lut_ok(int type);
 size_t iq_cpu_iq1_lut_row_bytes(int n);

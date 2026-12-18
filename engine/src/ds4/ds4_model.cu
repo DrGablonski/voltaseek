@@ -14456,12 +14456,11 @@ struct Model::Impl {
         const Q4xLayer* q4l = (q4x_on && (size_t) l.il < q4x_L.size()) ? &q4x_L[(size_t) l.il] : nullptr;
         {   // (the anatomy's recode share: rows the recoded forms serve, part 0's pointer as the entry's)
             int64_t rows = 0, rg = 0, rd = 0;
-            const bool fast = gg::iq_cpu_iq2_fast_enabled() && gg::iq_cpu_iq2_fast_ok(fm.td);
             for (const Ent& en : ents) {
                 rows += en.n;
                 if (q4x_use_gu(q4l, en.n) && q4l->gu_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed)) rg += en.n;
                 if (q4l != nullptr && q4l->dn_kind && q4l->dn_p[(size_t) en.e * kMaxNH].load(std::memory_order_relaxed)) rd += en.n;
-                else if (fast && en.n <= 16) st.lane_fast_rows += en.n;
+                else if (gg::iq_cpu_iq2_fast_use(fm.td, en.n)) st.lane_fast_rows += en.n;
             }
             st.lane_rows += rows, st.lane_rc_gu += rg, st.lane_rc_dn += rd;
             if (q4l && q4l->gu_kind == 5) st.lane_lut_rows += rg;
@@ -31353,7 +31352,7 @@ bool Model::lane_bench_cpu(bool lut, bool fast) {
     if (lut && (!p_->q4x_on || std::none_of(p_->q4x_L.begin(), p_->q4x_L.end(),
                                             [](const auto& layer) { return layer.gu_kind == 5; }))) return false;
     if (fast && (!gg::iq_cpu_iq2_fast_ok(gg::iq::kIQ2_XXS) || !gg::iq_cpu_iq2_fast_ok(gg::iq::kIQ2_XS) ||
-                 !gg::iq_cpu_iq2_fast_ok(gg::iq::kIQ2_S))) return false;
+                 (!gg::iq_cpu_iq2_selective() && !gg::iq_cpu_iq2_fast_ok(gg::iq::kIQ2_S)))) return false;
     gg::iq_cpu_switches(lut, fast);
     return true;
 }

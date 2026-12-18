@@ -114,6 +114,25 @@ int main(int argc, char** argv) {
     } else if (argc != 1) return 2;
     ggml_cpu_init();
     if (!ggml_cpu_has_avx2() || !ggml_cpu_has_fma() || !ggml_cpu_has_f16c()) return 77;
+    if (!threads) {
+        const bool selective = gg::iq_cpu_iq2_selective();
+        const bool enabled = gg::iq_cpu_iq2_fast_enabled();
+        // One bit per token count. Also exercise live off/on and restoring the environment.
+        for (int live : {0, 1, -1}) {
+            gg::iq_cpu_switches(-1, live);
+            const bool on = live < 0 ? enabled : live != 0;
+            for (int type : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ1_S}) {
+                const unsigned mask = type == GGML_TYPE_IQ1_S ? 0u : !selective ? 0x1fffeu
+                                    : type == GGML_TYPE_IQ2_XXS ? 0x116u : type == GGML_TYPE_IQ2_XS ? 0x1cu : 0u;
+                for (int nt = 0; nt <= 17; ++nt) {
+                    if (gg::iq_cpu_iq2_fast_use(type, nt) != (on && (mask & (1u << nt)))) {
+                        std::fprintf(stderr, "IQ2 dispatch mismatch: type=%d nt=%d live=%d\n", type, nt, live);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
     std::vector<int> cores;
     if (threads) {
         cores = maya::kernels::cpu::physical_cores(false);
