@@ -301,7 +301,7 @@ precedence over the matching `DS4_...` variable. The two switches are independen
   `iq_cpu_switches`'). The `DS4_LIVE_TUNE` key lives in `ds4_model.cu` and
   is not wired here.
 * `MAYA_DS4_IQ2_SELECT=<spec>` (default unset) names, per format, the token
-  counts that take IQ2_FAST2 (else IQ2_FAST): `xxs:1,3-16|xs:2-16|s:3-5,7-16`
+  counts that take IQ2_FAST2 (else IQ2_FAST): `xxs:5-16|xs:2-16|s:5,7-16`
   (`;` separates formats too; widths `n`, `a-b` within 1–16, `all`, `none`; a
   format left out takes none). It generalises `MAYA_DS4_IQ2_SELECTIVE`, which
   is its fixed table and keeps working without it. A spec that does not parse
