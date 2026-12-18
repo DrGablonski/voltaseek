@@ -2052,6 +2052,10 @@ struct Model::Impl {
         const char* v = ds4_env("DS4_LANE_PIPE");
         return v && !std::strcmp(v, "1") ? 1 : v && !std::strcmp(v, "stats") ? 2 : 0;
     }();
+    bool lane_graphs = [] {
+        const char* v = ds4_env("DS4_LANE_PIPE_GRAPHS");
+        return v && !std::strcmp(v, "1");
+    }();
     int lane_min_rows = 2;
     bool lane_pipe_said = false;
     std::thread service;
@@ -3525,6 +3529,9 @@ struct Model::Impl {
         eg_ahead_end();   // (its reads in flight: done before the reader stops)
         eg_io.stop();   // (its threads write into h_eg)
         for (auto& w : workers) w->stop();
+#if !defined(MAYA_USE_HIP)
+        for (auto& w : gwins) drop_graph(w);
+#endif
         for (size_t i = 0; i < chunks.size(); ++i)
             if (chunks[i] && chunks[i]->blas) {
                 cudaSetDevice(devs[i].id);
@@ -9551,7 +9558,9 @@ struct Model::Impl {
         //  tail - so no window, captured or eager, needs the wait; and a captured window cannot wait an uncaptured
         //  record at all: this stack's driver takes no cudaEventRecordExternal - measured, it refuses the flag.  A
         //  device's own seeding ran on this very stream anyway, its order the stream's own)
-        if (graphs_armed && graphs_on) return true;
+        // Multi-step seeding can still be in flight. A split post never
+        // captures tap(), so its eager copies can wait for those events.
+        if (graphs_armed && graphs_on && (!lane_graphs || graphs::t_mode != graphs::Mode::kEager)) return true;
         for (Dev& e : devs)
             if (e.ev_seed != nullptr && e.st != s) CK(cudaStreamWaitEvent(s, e.ev_seed, 0));
         return true;
@@ -27296,7 +27305,12 @@ struct Model::Impl {
         unsigned seq = 0, T = 0;
         bool spec = false;
         uint64_t phase = 0;
-        std::vector<GraphMem> mem;             // one a member that ran the window (a device its own graph)
+        // Unsplit: one graph per device. Split: [device][layer][side],
+        // with each combine's current pointers rebuilt on every fill.
+        std::vector<GraphMem> mem;
+        ds4_lane_pipe::GraphKey key{};
+        std::vector<x3::WinArgs> pending;
+        uint64_t used = 0;
     };
     // (the recap's snapshot: the window's host bookkeeping as its fill finds it.  The fill - a window's one cheap
     //  traversal - advances it once, as any window's does, and a recap's capture must run from this same start to
@@ -27348,6 +27362,35 @@ struct Model::Impl {
     int graphs_recaps = 0, graphs_capfails = 0;
     unsigned graphs_fuse_n = 0;   // (MAYA_DS4_GRAPHS_FUSE, the disarm test hook's counter)
     std::vector<GraphWin> gwins;
+    uint64_t graph_clock = 0;
+    GraphWin* lane_active = nullptr;  // pinned until both submission workers return
+    int lane_failures = 0, lane_recaps = 0;
+
+    void drop_graph(GraphWin& w) {
+        for (GraphMem& m : w.mem) {
+            if (!m.x && !m.g) continue;
+            cudaSetDevice(devs[(size_t) m.dev].id);
+            if (m.x) cudaGraphExecDestroy(m.x);
+            if (m.g) cudaGraphDestroy(m.g);
+        }
+        w = GraphWin();
+    }
+
+    // Split and ordinary windows share GRAPHS_WINS. Reuse an empty slot
+    // after a failed capture, otherwise age both kinds together when opted in.
+    GraphWin& new_graph() {
+        for (auto& w : gwins) if (w.mem.empty()) return w;
+        if (gwins.size() < (size_t) graphs_wins_max()) {
+            gwins.emplace_back();
+            return gwins.back();
+        }
+        auto* victim = &gwins.front();
+        if (lane_graphs)
+            for (auto& w : gwins) if (w.used < victim->used) victim = &w;
+        if (victim->key.split) ++st.lane_graph_evictions;
+        drop_graph(*victim);
+        return *victim;
+    }
     GraphWin gscratch;   // (a recap's capture: the window's second traversal, recorded into graphs - a shape that
                          //  left its bucket promotes this, its window the bucket's first run)
     GraphWin gfill;      // (every window's fill: its one cheap traversal's journals - a bucket hit's re-feed source
@@ -27487,7 +27530,7 @@ struct Model::Impl {
         kname(&nm, kf);
         return nm;
     }
-    bool graphs_refill(GraphMem& m, const graphs::Journal& src) {
+    bool graphs_refill(GraphMem& m, const graphs::Journal& src, bool split = false) {
         if (src.bad || src.e.size() != m.cap.size()) {
             if (graphs_debug()) {
                 std::fprintf(stderr, "ds4: graphs refill: %s: the fill took %zu launches, the capture %zu\n",
@@ -27553,7 +27596,20 @@ struct Model::Impl {
             }
             for (int a = 0; a < c.n; ++a)
                 if (f.sz[a] != c.sz[a]) return false;
-            if (c.dyn) {
+            // Static structs can carry padding. For split graphs, refresh
+            // changed bytes too, including a change back to the original
+            // value. Exact node handles make even identical sites distinct.
+            size_t changed = 0;
+            if (split) {
+                if (f.dyn != c.dyn) return false;
+                if (!c.dyn) {
+                    if (memcmp(&f.grid, &c.grid, sizeof(dim3)) || memcmp(&f.block, &c.block, sizeof(dim3)) ||
+                        f.smem != c.smem) return false;
+                    for (int a = 0; a < f.n; ++a) changed += f.sz[a];
+                    if (changed && !memcmp(src.a.data() + f.at, m.capa.data() + c.at, changed)) continue;
+                }
+            }
+            if (c.dyn || changed) {
                 cudaKernelNodeParams p = {};
                 p.func = reinterpret_cast<void*>(f.k);
                 p.gridDim = f.grid;
@@ -27575,6 +27631,7 @@ struct Model::Impl {
                     }
                     return false;
                 }
+                if (changed) std::memcpy(m.capa.data() + c.at, src.a.data() + f.at, changed);
                 continue;
             }
             if (memcmp(&f.grid, &c.grid, sizeof(dim3)) != 0 || memcmp(&f.block, &c.block, sizeof(dim3)) != 0 ||
@@ -27696,6 +27753,14 @@ struct Model::Impl {
                 }
             }
             return false;
+        }
+        // For a split capture the hooks recorded the exact dependency
+        // frontier after each launch. Require a bijection with the graph.
+        if (!m.node.empty()) {
+            if (m.node.size() != kns.size()) return false;
+            for (const auto& k : kns)
+                if (std::count(m.node.begin(), m.node.end(), k.n) != 1) return false;
+            return true;
         }
         m.node.assign(m.cap.size(), nullptr);
         std::vector<char> used(kns.size(), 0);
@@ -27844,20 +27909,11 @@ struct Model::Impl {
         Dev& d = devs[(size_t) head_dev];
         cudaSetDevice(d.id);
         const uint64_t ph = graphs_phase(p0, T);
-        auto drop = [&](GraphWin& w) {
-            for (GraphMem& m : w.mem) {   // (a member's exec and graph die in their own member's context - a
-                if (m.x == nullptr && m.g == nullptr) continue;   //  destroy from another's refused or worse,
-                cudaSetDevice(devs[(size_t) m.dev].id);   //  as the exec's re-feeds are (the smoke found that);
-                if (m.x != nullptr) cudaGraphExecDestroy(m.x);
-                if (m.g != nullptr) cudaGraphDestroy(m.g);
-            }
-            w = GraphWin();
-        };
         auto disarm = [&](const char* why) {
             if (graphs_armed)
                 std::fprintf(stderr, "ds4: MAYA_DS4_GRAPHS disarmed (%s); decode runs as before\n", why);
             graphs_armed = false;
-            for (GraphWin& w : gwins) drop(w);
+            for (GraphWin& w : gwins) drop_graph(w);
             gwins.clear();
         };
         // the eager window this run falls to (a capture that would not take, a bucket that would not hold)
@@ -27938,7 +27994,7 @@ struct Model::Impl {
         bool w_was_recap = false;   // (this window's promotion replaced a bucket - the recap budget reads it)
         int bent_ix = -1;   // (the fuse hook's bent entry, for its un-bend's trace)
         for (GraphWin& b : gwins)
-            if (!b.mem.empty() && b.seq == (unsigned) sq_bound && b.T == (unsigned) T && b.spec == spec_win &&
+            if (!b.mem.empty() && !b.key.split && b.seq == (unsigned) sq_bound && b.T == (unsigned) T && b.spec == spec_win &&
                 b.phase == ph)
                 w = &b;
         // the window's host bookkeeping as it starts: the fill below advances it once, as any window's one traversal
@@ -28065,6 +28121,7 @@ struct Model::Impl {
                           graphs_refill(m, gfill.mem[(size_t) m.dev].jr))) break;   //  to the device that took it)
                 }
             if (held) {
+                w->used = ++graph_clock;
                 graphs_recaps = 0;   // (a bucket that held: the re-captures before it were phases, not a bug - the
                                      //  disarm budget counts re-captures in a row only)
                 for (int di : members) {   // (the fill's journals spent - the window re-fed, the old bucket's execs
@@ -28097,16 +28154,12 @@ struct Model::Impl {
             if (graphs_debug())
                 std::fprintf(stderr, "ds4: graphs recap %d: dropping the bucket (seq %u T %u phase %llx), capturing "
                              "win %u anew\n", graphs_recaps, w->seq, w->T, (unsigned long long) w->phase, wplan.win);
-            drop(*w);
+            drop_graph(*w);
             // (a shape that keeps leaving its buckets disarms graphs - but only after this window's promotion
             //  ran: the capture below is the window's one advancing traversal on this path, and an eager retry
             //  would advance it again.  The budget is checked after the launch below)
-        } else if (gwins.size() >= (size_t) graphs_wins_max()) {   // (no room: the oldest bucket is evicted - the window
-            w = &gwins.front();   //  recaps for its own bucket, a rare shape worth an evicted common one)
-            drop(*w);
         } else {
-            gwins.emplace_back();
-            w = &gwins.back();
+            w = &new_graph();
         }
         // the recap: the window's shape left its bucket, or never had one.  The fill already advanced the window's
         // bookkeeping once; the capture that becomes the new bucket's must run from the state the fill started
@@ -28190,7 +28243,7 @@ struct Model::Impl {
                                  m.g == nullptr ? "the capture returned no graph"
                                                 : m.jr.bad ? "the journal cannot hold the window"
                                                            : cudaGetErrorString(ie));
-                drop(*w);
+                drop_graph(*w);
                 disarm("a member's graph would not instantiate");
                 restore();   // (the capture advanced the window once; the eager retry must run it from its start -
                 return eager();   //  twice-advanced is the recap hangs' very shape)
@@ -28201,22 +28254,15 @@ struct Model::Impl {
             m.jr.e.clear();
             m.jr.a.clear();
             if (!graphs_match(m)) {
-                // the window still runs - its own capture's graph, the values its own traversal staged.  The
-                // bucket cannot be re-fed without the match, so graphs disarm and decode continues eager; the
-                // window's bookkeeping already advanced in its one traversal, and an eager retry would advance
-                // it a second time (the recap hangs' very shape)
-                for (int dj : members) {
-                    GraphMem& mm = w->mem[(size_t) dj];
-                    if (mm.x == nullptr) continue;
-                    cudaSetDevice(devs[(size_t) dj].id);
-                    CK(cudaGraphLaunch(mm.x, devs[(size_t) dj].st));
-                    ++graphs_launched;
-                }
+                // No rank has launched. Retrying from the snapshot is safe,
+                // launching just the already-instantiated ranks is not.
                 disarm("a captured launch would not match its journal entry");
-                return true;
+                restore();
+                return eager();
             }
         }
         (void) any;
+        w->used = ++graph_clock;
         w->seq = (unsigned) sq_bound;
         w->T = (unsigned) T;
         w->spec = spec_win;
@@ -28251,6 +28297,13 @@ struct Model::Impl {
     bool forward_par(int64_t p0, int T, std::string& err) {
         wplan.win = ++win_seq;
         win_now.store(wplan.win, std::memory_order_release);
+#if !defined(MAYA_USE_HIP)
+        bool hit = false;
+        if (wplan.lane_cut && lane_graphs) {
+            lane_active = prepare_lane_graphs(p0, T, hit);
+            if (!lane_active) ++st.lane_graph_fallbacks;
+        }
+#endif
         std::vector<std::string> errs(devs.size());
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, p0, T, &errs] {
@@ -28258,6 +28311,29 @@ struct Model::Impl {
                 if (!run_dev((int) di, p0, T, wplan, e)) errs[di] = e.empty() ? "a device's thread failed" : e;
             });
         for (auto& w : workers) w->wait();
+#if !defined(MAYA_USE_HIP)
+        if (lane_active) {
+            // A GPU may already be waiting on the other rank. Returning to
+            // teardown or retrying after partial submission is unsafe.
+            for (const auto& e : errs)
+                if (!e.empty()) {
+                    std::fprintf(stderr, "ds4: split graph submission failed, cannot retry: %s\n", e.c_str());
+                    std::fflush(stderr);
+                    std::_Exit(kExitUnknown);
+                }
+            const auto count = lane_active->mem.size();
+            lane_active = nullptr;
+            graphs_launched += (unsigned) count;
+            st.lane_graph_launches += count;
+            if (hit) {
+                ++st.lane_graph_replays;
+                if (wplan.nrow && wplan.rseq[0] != wplan.rseq[wplan.lane_cut]) ++st.lane_graph_pairs;
+            } else ++st.lane_graph_captures;
+            if (graphs_debug() || st.lane_graph_captures + st.lane_graph_replays == 1)
+                std::fprintf(stderr, "ds4: split graph %s %d+%d rows, %zu launches\n",
+                             hit ? "replay" : "capture", wplan.lane_cut, T - wplan.lane_cut, count);
+        }
+#endif
         for (const std::string& e : errs)
             if (!e.empty()) {
                 err = e;
@@ -28320,6 +28396,125 @@ struct Model::Impl {
         }
     };
 
+#if !defined(MAYA_USE_HIP)
+    // Only the post is a graph. Its producer publishes into the current
+    // ring slot. The corresponding wait and combine are ordinary launches
+    // made later by run_lane_pipe, using this traversal's WinArgs.
+    size_t lane_index(int di, int il, int side) const {
+        return ((size_t) di * g.nl + il) * 2 + side;
+    }
+
+    bool lane_graph_member(GraphWin& w, bool hit, int di, int64_t p0, int T, std::string& err) {
+        Dev& d = devs[(size_t) di];
+        CK(cudaSetDevice(d.id));
+        CK(cudaStreamSynchronize(d.st));
+        if (d.st2) CK(cudaStreamSynchronize(d.st2));
+        // Preparation must be reversible at any post on either rank.
+        // LaneRows restores view pointers. Only the real launch counts
+        // experts. Neither the head nor the mailbox allocator runs here.
+        const unsigned ar = d.ar_seq;
+        const int qn = d.q_fin_n;
+        const bool qp = d.q_fin_on;
+        const Finish q = d.q_fin;
+        const auto& wp = wplan;
+        const auto post = [&](int il, int side, unsigned generation) -> bool {
+            const size_t i = lane_index(di, il, side);
+            GraphMem& m = w.mem[i];
+            m.dev = di;
+            const auto part = ds4_lane_pipe::half(T, wp.nrow ? wp.rseq : nullptr, wp.lane_cut, side);
+            const int64_t start = wp.nrow ? wp.rpos[part.row] : p0 + part.row;
+            LaneRows view(d, part.row, g.dim, g.hc, topk_stride(), cand_stride());
+            d.ar_seq = generation - 1;
+            m.jr.clear();
+            if (!hit) {
+                CK(cudaStreamBeginCapture(d.st, cudaStreamCaptureModeThreadLocal));
+                graphs::t_nodes = &m.node;
+            }
+            graphs::t_journal = &m.jr;
+            graphs::t_mode = hit ? graphs::Mode::kFill : graphs::Mode::kCapture;
+            const bool ok = layer(L[(size_t) il], d.mi, start, part.n, wp, err, &part, &w.pending[i]);
+            graphs::t_mode = graphs::Mode::kEager;
+            graphs::t_journal = nullptr;
+            graphs::t_nodes = nullptr;
+            if (!hit) {
+                // Always end a successful begin, even on a failed layer.
+                CK(cudaStreamEndCapture(d.st, &m.g));
+            }
+            const unsigned seq = side ? wp.seq_b[il] : wp.seq[il];
+            const unsigned* wait = !d.mi && seq ? &resps[seq % kRing].seq : nullptr;
+            if (!ok || d.ar_seq != generation || m.jr.bad || m.jr.e.empty() ||
+                w.pending[i].wait_val != seq || w.pending[i].wait_ptr != wait) return false;
+            if (hit) return m.x && graphs_refill(m, m.jr, true);
+            if (!m.g || m.node.empty()) return false;
+            m.cap = std::move(m.jr.e);
+            m.capa = std::move(m.jr.a);
+            if (!graphs_match(m)) return false;
+            CK(cudaGraphInstantiateWithFlags(&m.x, m.g, 0));
+            return true;
+        };
+        bool ok = ds4_lane_pipe::prepare(g.nl, ar, post);
+        d.ar_seq = ar;
+        d.q_fin_n = qn;
+        d.q_fin_on = qp;
+        d.q_fin = q;
+        if (!ok) (void) cudaGetLastError();  // consume the refused capture on its own thread
+        return ok;
+    }
+
+    // Decide for the whole window before either worker can publish. Even
+    // a late refusal discards both ranks, including partially updated execs.
+    GraphWin* prepare_lane_graphs(int64_t p0, int T, bool& hit) {
+        const auto& wp = wplan;
+        const int cut = wp.lane_cut;
+        const int64_t pa = wp.nrow ? wp.rpos[0] : p0;
+        const int64_t pb = wp.nrow ? wp.rpos[cut] : p0 + cut;
+        if (!graphs_armed || !graphs_env() || pa < kGraphFirstPos || pb < kGraphFirstPos ||
+            !idle_ev.empty() || x_early || sync_decode || lane_picks || ln_win || ln_zc_nowait ||
+            lane_failures >= 3 || lane_recaps > graphs_recap_max() ||
+            (graphs_max_win() && graphs_win_n >= (unsigned) graphs_max_win())) return nullptr;
+        // The optional direct peer kernel bypasses the journal. It must
+        // never run during a fill, even for one of two unequal halves.
+        for (const Dev& d : devs)
+            if (window_peer(d, cut * g.dim) || window_peer(d, (T - cut) * g.dim)) return nullptr;
+        ++graphs_win_n;
+        ds4_lane_pipe::GraphKey key{T, cut, sq_bound, wp.nrow ? wp.rseq[0] : sq_bound,
+                                    wp.nrow ? wp.rseq[cut] : sq_bound, wp.nrow != 0, spec_win, live_tune_gen, {}};
+        key.layers.reserve(3 * g.nl);
+        for (int il = 0; il < g.nl; ++il)
+            key.layer(L[(size_t) il].ratio, pa, pb, wp.seq[il] != 0);
+        GraphWin* w = nullptr;
+        for (auto& b : gwins) if (b.key == key) { w = &b; break; }
+        hit = w != nullptr;
+        if (!hit) {
+            w = &new_graph();
+            w->key = std::move(key);
+            w->mem.resize(4 * g.nl);
+            w->pending.resize(w->mem.size());
+        }
+        std::array<std::string, 2> errors;
+        std::array<bool, 2> ok{};
+        const int before = gg::launch_errors();
+        for (int di = 0; di < 2; ++di)
+            workers[di]->submit([&, di] { ok[di] = lane_graph_member(*w, hit, di, p0, T, errors[di]); });
+        for (auto& worker : workers) worker->wait();
+        if (!ok[0] || !ok[1] || gg::launch_errors() != before) {
+            if (hit) {
+                ++st.lane_graph_invalidations;
+                ++lane_recaps;
+            } else ++lane_failures;
+            if (graphs_debug() || lane_failures == 3 || lane_recaps == graphs_recap_max() + 1)
+                std::fprintf(stderr, "ds4: split graph %s refused at %d+%d (members %d/%d, %s %s), eager split\n",
+                             hit ? "refill" : "capture", cut, T - cut, (int) ok[0], (int) ok[1],
+                             errors[0].c_str(), errors[1].c_str());
+            drop_graph(*w);
+            return nullptr;
+        }
+        if (hit) lane_recaps = 0;
+        w->used = ++graph_clock;
+        return w;
+    }
+#endif
+
     bool run_lane_pipe(Dev& d, int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
         const int D = g.dim, H = g.hc, mi = d.mi;
         const int* seq = wp.nrow ? wp.rseq : nullptr;
@@ -28333,6 +28528,16 @@ struct Model::Impl {
             const int64_t pos0 = wp.nrow ? wp.rpos[part.row] : p0 + part.row;
             LaneRows rows(d, part.row, D, H, topk_stride(), cand_stride());
             if (!mi && !tap(d, il, part.n, err, part.row)) return false;
+#if !defined(MAYA_USE_HIP)
+            if (lane_active) {
+                const size_t i = lane_index(di, il, side);
+                pending[side] = lane_active->pending[i];
+                CK(cudaGraphLaunch(lane_active->mem[i].x, s));
+                ++d.ar_seq;   // the attention reduction inside the post
+                if (!mi) st.experts += (int64_t) part.n * L[(size_t) il].k_exp;
+                return true;
+            }
+#endif
             return layer(L[(size_t) il], mi, pos0, part.n, wp, err, &part, &pending[side]);
         };
         auto finish = [&](int, int side) {
@@ -29600,7 +29805,8 @@ struct Model::Impl {
                 prof_mark(d, 3);   // (DS4_PROF: a window's experts - without DS4_MOE_LATE_PART the host's answer waited
                                    //  for inside them)
             }
-            if (mi == 0) st.experts += (int64_t) T * l.k_exp;
+            if (mi == 0 && (!half || graphs::t_mode == graphs::Mode::kEager))
+                st.experts += (int64_t) T * l.k_exp;
             if (mi == 0 && l.mtp) st.draft_experts += (int64_t) T * l.k_exp;
             if (pending) {
                 // Join before the next half reuses the side stream's mix

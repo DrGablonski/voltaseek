@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <utility>
 #include <vector>
 
@@ -44,6 +45,39 @@ bool run(int layers, Post post, Finish finish) {
             if (!post(l, side)) return false;
         }
     return !layers || (finish(layers - 1, 0) && finish(layers - 1, 1));
+}
+
+// Only the launch geometry belongs in the cache. Positions, current
+// mailbox slots and collective generations come from each new traversal.
+struct GraphKey {
+    int rows, split, bound, a, b;
+    bool multi, spec;
+    uint32_t tune;
+    // Exact compressor completions on each side and mailbox presence per layer.
+    std::vector<uint8_t> layers;
+
+    void layer(int ratio, int64_t pa, int64_t pb, bool mailbox) {
+        auto groups = [ratio](int64_t p, int n) {
+            return (uint8_t) (ratio > 0 ? (p + n) / ratio - p / ratio : 0);
+        };
+        layers.push_back(groups(pa, split));
+        layers.push_back(groups(pb, rows - split));
+        layers.push_back(mailbox);
+    }
+    bool operator==(const GraphKey& k) const {
+        return rows == k.rows && split == k.split && bound == k.bound && a == k.a && b == k.b &&
+               multi == k.multi && spec == k.spec && tune == k.tune && layers == k.layers;
+    }
+};
+
+// A post contains exactly one attention all-reduce. The preceding
+// combines stay eager, each consuming one more collective generation.
+// Use the actual schedule to derive the arguments for both TP workers.
+template<class Prepare>
+bool prepare(int layers, unsigned start, Prepare prepare_post) {
+    auto post = [&](int l, int side) { return prepare_post(l, side, ++start); };
+    auto finish = [&](int, int) { ++start; return true; };
+    return run(layers, post, finish);
 }
 
 // CPU service sees picks in (expert, row * stride + rank) order after

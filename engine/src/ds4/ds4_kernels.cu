@@ -96,8 +96,10 @@ void glmf_hook(const void* kernel, dim3 grid, dim3 block, size_t smem, cudaStrea
     std::memcpy(&k, &kernel, sizeof k);
     void* vp[1] = {const_cast<void*>(arg)};
     const unsigned short sz[1] = {(unsigned short) bytes};
-    if (!graphs::note(k, grid, block, smem, 1, sz, vp))
+    if (!graphs::note(k, grid, block, smem, 1, sz, vp)) {
         (void) cudaLaunchKernel(reinterpret_cast<const void*>(k), grid, block, (void**) vp, smem, s);
+        if (graphs::t_mode == graphs::Mode::kCapture) graphs::record_node(s);
+    }
 }
 }  // namespace
 // (glm_fast.cu holds the launch-hook pointer and offers this setter; point it at our journaling launch before any

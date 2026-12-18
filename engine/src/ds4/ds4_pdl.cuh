@@ -107,6 +107,26 @@ struct Dyn {
     ~Dyn() { t_dyn = save; }
 };
 
+// A split post reuses scratch addresses across operations. Record the
+// actual node at launch, even when two kernels have identical parameters.
+// The capture owner verifies one distinct node per journal entry.
+#if !defined(MAYA_USE_HIP)
+inline thread_local std::vector<cudaGraphNode_t>* t_nodes = nullptr;
+inline void record_node(cudaStream_t s) {
+    if (!t_nodes) return;
+    cudaStreamCaptureStatus status;
+    const cudaGraphNode_t* deps = nullptr;
+    size_t n = 0;
+    if (cudaStreamGetCaptureInfo_v2(s, &status, nullptr, nullptr, &deps, &n) != cudaSuccess ||
+        status != cudaStreamCaptureStatusActive || n != 1 || !deps)
+        static_cast<Journal*>(t_journal)->bad = true;
+    else
+        t_nodes->push_back(deps[0]);
+}
+#else
+inline void record_node(cudaStream_t) {}
+#endif
+
 namespace detail {
 // the offsets of the staging slots: argument i's own 32-aligned slot, its size rounded up, the buffer 32-aligned
 template <typename... P, size_t... I>
@@ -144,6 +164,7 @@ inline bool staged(void (*kernel)(P...), dim3 grid, dim3 block, size_t smem, cud
     // journal took (on a compute-capability 9.0 device this plain launch drops the eager path's PDL attribute:
     // a scheduling property, never the arithmetic)
     (void) cudaLaunchKernel(reinterpret_cast<const void*>(kernel), grid, block, (void**) vp, smem, s);
+    record_node(s);
     return true;
 }
 }  // namespace detail

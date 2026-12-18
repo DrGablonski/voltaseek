@@ -124,6 +124,10 @@ struct Stats {
     int64_t tokens = 0;
     int64_t lane_pipe_solo = 0;   // split single-request verification windows
     int64_t lane_pipe_pairs = 0;   // completed two-conversation windows using DS4_LANE_PIPE
+    int64_t lane_graph_captures = 0, lane_graph_replays = 0;   // whole split windows, both ranks
+    int64_t lane_graph_pairs = 0;   // replays with two independent conversations
+    int64_t lane_graph_invalidations = 0, lane_graph_evictions = 0, lane_graph_fallbacks = 0;
+    int64_t lane_graph_launches = 0;   // individual half-layer launches, including first use
     int64_t experts = 0, cpu_experts = 0;   // routed experts run, and how many of them on the CPU lane
     int64_t lane_rows = 0, lane_rc_gu = 0, lane_rc_dn = 0;   // IQ lane rows (entry x tokens); of them on a recoded gate/up, down
     int64_t draft_experts = 0, draft_cpu = 0;   // ... of them the DSpark blocks', and theirs on the CPU lane

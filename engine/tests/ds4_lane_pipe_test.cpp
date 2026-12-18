@@ -42,7 +42,63 @@ static void schedule(int layers) {
     REQUIRE(done[0] == layers - 1 && done[1] == layers - 1);
 }
 
+static void graph_keys() {
+    auto key = [](int split, int pa, int pb, bool mailbox = true) {
+        lp::GraphKey k{6, split, 0, 0, 1, true, true, 12, {}};
+        for (int ratio : {0, 1, 2, 4}) k.layer(ratio, pa, pb, mailbox);
+        return k;
+    };
+    const auto ref = key(3, 64, 76);
+    REQUIRE(key(3, 68, 80) == ref);   // new positions, same shapes
+    REQUIRE(!(key(2, 64, 76) == ref));
+    REQUIRE(!(key(3, 65, 76) == ref));
+    REQUIRE(!(key(3, 64, 77) == ref));
+    REQUIRE(!(key(3, 64, 76, false) == ref));
+    // Same total completions, opposite halves.
+    REQUIRE(!(key(3, 65, 76) == key(3, 64, 77)));
+    for (int field = 0; field < 7; ++field) {
+        auto changed = ref;
+        switch (field) {
+            case 0: ++changed.rows; break;
+            case 1: ++changed.bound; break;
+            case 2: ++changed.tune; break;
+            case 3: changed.spec = false; break;
+            case 4: changed.multi = false; break;
+            case 5: changed.b = changed.a; break;
+            case 6: std::swap(changed.a, changed.b); break;
+        }
+        REQUIRE(!(changed == ref));
+    }
+}
+
+static void graph_generations(int layers, unsigned start) {
+    std::vector<unsigned> ar;
+    auto prepare = [&](int l, int b, unsigned generation) {
+        REQUIRE((int) ar.size() == 2 * l + b);
+        ar.push_back(generation);
+        return true;
+    };
+    REQUIRE(lp::prepare(layers, start, prepare));
+    auto post = [&](int l, int b) {
+        REQUIRE(ar[2 * l + b] == ++start);
+        return true;
+    };
+    auto finish = [&](int, int) { ++start; return true; };
+    REQUIRE(lp::run(layers, post, finish));
+    for (int fail = 0; fail < 2 * layers; ++fail) {
+        int calls = 0;
+        auto refuse = [&](int, int, unsigned) { return calls++ != fail; };
+        REQUIRE(!lp::prepare(layers, start, refuse));
+        REQUIRE(calls == fail + 1);
+    }
+}
+
 int main() {
+    graph_keys();
+    for (int n : {1, 2, 40, 64}) {
+        graph_generations(n, 61);
+        graph_generations(n, ~7u);
+    }
     REQUIRE(lp::cut(1, nullptr) == 0);
     int three[] = {1, 2, 3};
     REQUIRE(lp::cut(3, three) == 0);
