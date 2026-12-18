@@ -75,7 +75,8 @@ struct LiveSwitch {
     const char* name;
     std::atomic<int>* live;
 };
-const LiveSwitch kLive[] = {{"iq1_lut", &live_iq1_lut}, {"iq2_fast", &live_iq2_fast}};
+const LiveSwitch kLive[] = {{"iq1_lut", &live_iq1_lut}, {"iq2_fast", &live_iq2_fast},
+                            {"iq2_fast2", &live_iq2_fast2}};
 }  // namespace
 bool iq_cpu_live_set(const char* name, int value) {
     if (name == nullptr || value < -1 || value > 1) return false;
