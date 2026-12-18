@@ -71,19 +71,28 @@ void iq_cpu_switches(int lut, int fast) {
     live_iq2_fast.store(fast, std::memory_order_relaxed);
 }
 // Live switches for the in-process A/B benches (ds4_lane_bench --replay): one line a switch below, name -> its override.
+// (iq1s_rows: the engine's own switch, iq_cpu_iq1s_rows - 0 = ggml-cpu's dot for IQ1_S, as on the TP2 path unless
+//  DS4_IQ1S_ROWS=1; -1 = its default, on)
 namespace {
+std::atomic<int> live_iq1_fast{-1};
 struct LiveSwitch {
     const char* name;
     std::atomic<int>* live;
+    void (*set)(int);
 };
-const LiveSwitch kLive[] = {{"iq1_lut", &live_iq1_lut}, {"iq2_fast", &live_iq2_fast},
-                            {"iq2_fast2", &live_iq2_fast2}};
+const LiveSwitch kLive[] = {{"iq1_lut", &live_iq1_lut, nullptr}, {"iq2_fast", &live_iq2_fast, nullptr},
+                            {"iq2_fast2", &live_iq2_fast2, nullptr}, {"iq1_fast", &live_iq1_fast, nullptr},
+                            {"iq1_pf", &live_iq1_variant[kIq1Pf], nullptr},
+                            {"iq1x_pf", &live_iq1_variant[kIq1xPf], nullptr},
+                            {"iq1_fast8", &live_iq1_variant[kIq1Fast8], nullptr},
+                            {"iq1s_rows", nullptr, [](int v) { iq_cpu_iq1s_rows(v != 0); }}};
 }  // namespace
 bool iq_cpu_live_set(const char* name, int value) {
     if (name == nullptr || value < -1 || value > 1) return false;
     for (const LiveSwitch& l : kLive)
         if (std::strcmp(name, l.name) == 0) {
-            l.live->store(value, std::memory_order_relaxed);
+            if (l.live != nullptr) l.live->store(value, std::memory_order_relaxed);
+            else l.set(value);
             return true;
         }
     return false;
@@ -1464,7 +1473,8 @@ bool iq1_fast_enabled() {
         if (!v) v = std::getenv("DS4_IQ1_FAST");
         return v && std::atoi(v) != 0;
     }();
-    return enabled;
+    const int live = live_iq1_fast.load(std::memory_order_relaxed);   // (the replay bench's in-process A/B)
+    return live < 0 ? enabled : live != 0;
 }
 
 // The same signed byte products and int16 sums as iq1s_rows_avx2. Keep the eight float lanes per token in their
