@@ -129,6 +129,8 @@ if(_ds4_python3)
                                              ${CMAKE_CURRENT_BINARY_DIR}/ds4_lane_census_test.csv)
   set_tests_properties(ds4_lane_census_tool PROPERTIES FIXTURES_REQUIRED ds4_lane_census
                        PASS_REGULAR_EXPRESSION "recode cache now: 36 roles")
+  # the lane profile export (--export-profile, --synthetic: tools/ds4/test_lane_profile.py) and the committed CI profile
+  add_test(NAME ds4_lane_profile_tool COMMAND ${_ds4_python3} ${CMAKE_CURRENT_SOURCE_DIR}/tools/ds4/test_lane_profile.py)
 endif()
 # IQ1_S's rows with DS4_IQ1_FAST off and on, iq1x and iq1_lut, against the original AVX2 rows and ggml-cpu's dot bit for bit,
 # 1-16 tokens (no GPU; includes ds4_iq_cpu.cpp as ds4_iq1_bench does); --bench --threads N times them
