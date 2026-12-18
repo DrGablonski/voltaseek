@@ -83,7 +83,7 @@ The one remaining way to hide the lane. Split each decode step into two halves (
 - [x] Same-state logit and rollback check on the box: 57 cases / 590 logit rows bit-identical; pair check 94 rows identical; 58/58 resident runs token-identical
 - [x] Warm interleaved measurement with the resident bench (`--lane-bench`): two conversations +27 % total; one user +5 % / ±0 / +17 % by prompt; `min_rows` 2–5 similar
 - [x] In production since Dec 17, 21:26 UTC (`DS4_LANE_PIPE=1`)
-- [ ] CUDA graph replay for split windows, today they run eagerly ([#12](https://github.com/luis-7654/voltaseek/issues/12))
+- [ ] Verify and time [opt-in split CUDA graphs](BENCHMARKS.md#split-cuda-graphs-on-two-v100s) on both V100s ([#12](https://github.com/luis-7654/voltaseek/issues/12))
 - [ ] Measure with the production setting `MAYA_DS4_FLY_WINDOW=1` (the Dec 17 runs used 0) and the real cross-half sharing (`DS4_LANE_PIPE=stats`)
 
 ### Phase 4: GPU side and drafting (~69 → 87–100 tok/s)

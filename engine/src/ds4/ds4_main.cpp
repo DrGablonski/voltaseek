@@ -4540,6 +4540,11 @@ int check_opt15(maya::ds4::Model& m, const std::vector<int>& ids, int n, uint64_
 
 int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n, int bench_rows = -1) {
     const auto prior_pairs = m.stats().lane_pipe_pairs;
+    const auto prior_replays = m.stats().lane_graph_pairs;
+    const auto prior_fallbacks = m.stats().lane_graph_fallbacks;
+    const char* fly = ds4_env("DS4_FLY_WINDOW");
+    const bool fly_bench = bench_rows >= 0 && fly && std::atoi(fly) > 0;
+    if (ids.empty()) return 2;
     const int N = m.seq_count(), V = m.vocab();
     std::string err;
     std::vector<std::vector<int>> prompts((size_t) N);
@@ -4637,6 +4642,13 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n, int ben
         std::fprintf(stderr, "multi check: expected %d pipelined pair windows, saw %lld\n",
                      n - 1, (long long) pairs);
         return 1;
+    }
+    const char* split_graphs = ds4_env("DS4_LANE_PIPE_GRAPHS");
+    const bool require_replay = bench_rows < 0 && expect_pairs && split_graphs && !std::strcmp(split_graphs, "1");
+    const auto pair_hits = m.stats().lane_graph_pairs - prior_replays;
+    if (require_replay) {
+        std::printf("multi check: %lld ordinary paired split graph replays\n", (long long) pair_hits);
+        if (!pair_hits) return 1;
     }
     const double steps = (double) (n - 1);
     std::printf("multi check: %d conversations x %d tokens: logits bit for bit in %lld of %lld rows (max |d| %.3g); "
@@ -4766,6 +4778,15 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n, int ben
             ms_spec = now_ms() - t0;
         }
         if (pass == 0) ms_spec_alone = ms_spec;
+        // FLy can change the accepted tokens. The resident driver compares
+        // each draft schedule across planner modes instead of treating its
+        // difference from exact greedy decoding as a graph failure.
+        if (fly_bench)
+            for (const auto& seq : spec_t) {
+                std::printf("FLY_IDS");
+                for (int id : seq) std::printf(" %d", id);
+                std::puts("");
+            }
         bool same_all = true;
         for (int i = 0; i < N; ++i) {
             size_t d = 0;
@@ -4774,7 +4795,7 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n, int ben
             same_all = same_all && same;
             if (!same) std::printf("multi check: conversation %d with the drafter (pass %d): differs from token %zu on\n", i, pass, d);
         }
-        spec_same = spec_same && same_all;
+        if (!fly_bench) spec_same = spec_same && same_all;
         static const char* const what[3] = {"alone with the drafter", "together, drafts one after another",
                                             "together, drafts in one pass"};
         std::printf("multi check: %d conversations x %d tokens %s: tokens the same: %s; %lld rounds%s, drafts %lld of "
@@ -4784,24 +4805,77 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n, int ben
                     ms_spec > 0 ? 1000.0 * steps * N / ms_spec : 0.0, ms_spec > 0 ? ms_together / ms_spec : 0.0,
                     ms_spec > 0 ? ms_spec_alone / ms_spec : 0.0);
     }
+    if (require_replay && m.draft_block() > 0) {
+        const auto hits = m.stats().lane_graph_pairs - prior_replays - pair_hits;
+        std::printf("multi check: %lld speculative paired split graph replays\n", (long long) hits);
+        if (!hits) return 1;
+    }
+    if (require_replay && m.draft_block() > 0 && n >= 25) {
+        // Keep T fixed while moving the cut and reversing the slot order.
+        // Force rejection at the first offered draft, so the first row
+        // after every rollback must still match the saved greedy logits.
+        if (!prompt(0) || !prompt(1)) return 1;
+        constexpr int cuts[] = {1, 2, 3, 2};
+        int asymmetric_hits[2] = {};
+        for (int k = 0; k < 24; ++k) {
+            const int flip = (k / 4) % 2, cut = cuts[k % 4];
+            const int order[] = {flip, 1 - flip}, lengths[] = {cut, 4 - cut};
+            int input[2][3];
+            const int* ptr[] = {input[0], input[1]};
+            for (int j = 0; j < 2; ++j) {
+                const auto& ref = alone[order[j]];
+                input[j][0] = ref[k];
+                input[j][1] = input[j][2] = (ref[k + 1] + 1) % V;
+            }
+            const auto prior = m.stats().lane_graph_pairs;
+            if (!m.step_multi_spec(order, ptr, lengths, 2, err) || !m.logits(lg) || lg.size() != (size_t) 4 * V) {
+                std::fprintf(stderr, "multi check: variable cut failed: %s\n", err.c_str());
+                return 1;
+            }
+            if (cut != 2 && m.stats().lane_graph_pairs > prior) ++asymmetric_hits[flip];
+            for (int j = 0; j < 2; ++j) {
+                const int slot = order[j];
+                std::vector<int> drafts(input[j] + 1, input[j] + lengths[j]);
+                int accepted = -1, next = -1;
+                if (std::memcmp(lg.data() + (j ? (size_t) cut * V : 0), lg_alone[slot][k].data(),
+                                (size_t) V * sizeof(float)) ||
+                    !m.verify_multi(j, drafts, 0, 1, 0, 0, 0, 0, accepted, next, err) || accepted != 0 ||
+                    next != alone[slot][k + 1] || m.seq_pos(slot) != (int64_t) prompts[slot].size() + k + 1) {
+                    std::fprintf(stderr, "multi check: rollback mismatch at step %d, cut %d, slot %d: %s\n",
+                                 k, cut, slot, err.c_str());
+                    return 1;
+                }
+            }
+        }
+        std::printf("multi check: 48 variable-cut rows identical, asymmetric replays by order %d/%d\n",
+                    asymmetric_hits[0], asymmetric_hits[1]);
+        if (!asymmetric_hits[0] || !asymmetric_hits[1]) return 1;
+    }
+    if (require_replay && m.stats().lane_graph_fallbacks != prior_fallbacks) {
+        std::fprintf(stderr, "multi check: %lld split graph fallbacks (check prompt length and configuration)\n",
+                     (long long) (m.stats().lane_graph_fallbacks - prior_fallbacks));
+        return 1;
+    }
     return tokens_same && spec_same && same_rows == rows ? 0 : 1;
 }
 
 // Standalone test protocol. Only change the window planner between completed
 // commands. Prompts start from scratch while weights and recoded experts stay hot.
 int lane_bench(maya::ds4::Model& m) {
-    std::printf("READY slots=%d context=%lld drafter=%d\n", m.seq_count(), (long long) m.max_context(), m.draft_block());
+    const char* fly = ds4_env("DS4_FLY_WINDOW");
+    std::printf("READY slots=%d context=%lld drafter=%d fly=%d\n", m.seq_count(), (long long) m.max_context(),
+                m.draft_block(), fly && std::atoi(fly) > 0);
     std::fflush(stdout);
     std::string line, err;
     while (std::getline(std::cin, line) && line != "QUIT") {
         ds4_lane_bench::Request r;
         if (!ds4_lane_bench::parse(line, m.seq_count(), m.vocab(), m.max_context(), r) ||
             (r.confidence >= 0 && m.draft_block() <= 0)) {
-            std::puts("ERROR expected SOLO|PAIR min_rows tokens confidence id,id,... (PAIR needs two slots and confidence 0)");
+            std::puts("ERROR expected SOLO|PAIR min_rows tokens confidence id,id,... [eager] (PAIR needs two slots and confidence 0)");
             std::fflush(stdout);
             continue;
         }
-        m.lane_bench_mode(r.min_rows);
+        m.lane_bench_mode(r.min_rows, r.eager);
         const auto before = m.stats();
         if (r.pair) {
             if (check_multi(m, r.ids, r.tokens, r.min_rows)) return 1;
@@ -4839,9 +4913,19 @@ int lane_bench(maya::ds4::Model& m) {
             for (int id : output) std::printf(" %d", id);
             std::puts("");
         }
-        std::printf("DONE min_rows=%d solo_splits=%lld pair_splits=%lld\n", r.min_rows,
-                    (long long) (m.stats().lane_pipe_solo - before.lane_pipe_solo),
-                    (long long) (m.stats().lane_pipe_pairs - before.lane_pipe_pairs));
+        const auto& s = m.stats();
+        std::printf("DONE min_rows=%d solo_splits=%lld pair_splits=%lld eager=%d "
+                    "captures=%lld replays=%lld pair_replays=%lld invalidations=%lld evictions=%lld "
+                    "fallbacks=%lld graph_launches=%lld\n", r.min_rows,
+                    (long long) (s.lane_pipe_solo - before.lane_pipe_solo),
+                    (long long) (s.lane_pipe_pairs - before.lane_pipe_pairs), (int) r.eager,
+                    (long long) (s.lane_graph_captures - before.lane_graph_captures),
+                    (long long) (s.lane_graph_replays - before.lane_graph_replays),
+                    (long long) (s.lane_graph_pairs - before.lane_graph_pairs),
+                    (long long) (s.lane_graph_invalidations - before.lane_graph_invalidations),
+                    (long long) (s.lane_graph_evictions - before.lane_graph_evictions),
+                    (long long) (s.lane_graph_fallbacks - before.lane_graph_fallbacks),
+                    (long long) (s.lane_graph_launches - before.lane_graph_launches));
         std::fflush(stdout);
     }
     return 0;
@@ -5563,7 +5647,7 @@ int main(int argc, char** argv) {
         }
         return check_opt15(m, parse_ids(ids_s), std::max(4, n), cli_seed, temp > 0 ? temp : 0.8f, dump);
     }
-    if ((multi_check || parts_check || marks_check) && ids_s[0] == '@' && DS4_OPT15(CHECK)) {
+    if ((multi_check || ((parts_check || marks_check) && DS4_OPT15(CHECK))) && ids_s[0] == '@') {
         std::ifstream f(ids_s.substr(1));
         if (!f) return 2;
         ids_s.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());

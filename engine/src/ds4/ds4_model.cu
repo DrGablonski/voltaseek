@@ -2056,6 +2056,8 @@ struct Model::Impl {
         const char* v = ds4_env("DS4_LANE_PIPE_GRAPHS");
         return v && !std::strcmp(v, "1");
     }();
+    bool lane_eager = false;   // resident bench control, retain graph cache
+    bool lane_refuse = false;  // lane_pipe_check only, reject a fully refilled rank before dispatch
     int lane_min_rows = 2;
     bool lane_pipe_said = false;
     std::thread service;
@@ -28299,7 +28301,7 @@ struct Model::Impl {
         win_now.store(wplan.win, std::memory_order_release);
 #if !defined(MAYA_USE_HIP)
         bool hit = false;
-        if (wplan.lane_cut && lane_graphs) {
+        if (wplan.lane_cut && lane_graphs && !lane_eager) {
             lane_active = prepare_lane_graphs(p0, T, hit);
             if (!lane_active) ++st.lane_graph_fallbacks;
         }
@@ -28308,19 +28310,23 @@ struct Model::Impl {
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, p0, T, &errs] {
                 std::string e;
-                if (!run_dev((int) di, p0, T, wplan, e)) errs[di] = e.empty() ? "a device's thread failed" : e;
+                if (!run_dev((int) di, p0, T, wplan, e)) {
+                    errs[di] = e.empty() ? "a device's thread failed" : e;
+#if !defined(MAYA_USE_HIP)
+                    // The peer can already be waiting at a collective.
+                    // Do not wait for that worker or run CUDA teardown.
+                    if (lane_active) {
+                        std::fprintf(stderr, "ds4: split graph member %zu failed after dispatch: %s\n", di,
+                                     errs[di].c_str());
+                        std::fflush(stderr);
+                        std::_Exit(kExitUnknown);
+                    }
+#endif
+                }
             });
         for (auto& w : workers) w->wait();
 #if !defined(MAYA_USE_HIP)
         if (lane_active) {
-            // A GPU may already be waiting on the other rank. Returning to
-            // teardown or retrying after partial submission is unsafe.
-            for (const auto& e : errs)
-                if (!e.empty()) {
-                    std::fprintf(stderr, "ds4: split graph submission failed, cannot retry: %s\n", e.c_str());
-                    std::fflush(stderr);
-                    std::_Exit(kExitUnknown);
-                }
             const auto count = lane_active->mem.size();
             lane_active = nullptr;
             graphs_launched += (unsigned) count;
@@ -28453,6 +28459,14 @@ struct Model::Impl {
             return true;
         };
         bool ok = ds4_lane_pipe::prepare(g.nl, ar, post);
+        // Upload before either rank starts spinning on its first collective.
+        if (ok && !hit) {
+            for (int il = 0; il < g.nl && ok; ++il)
+                for (int side = 0; side < 2 && ok; ++side)
+                    ok = cudaGraphUpload(w.mem[lane_index(di, il, side)].x, d.st) == cudaSuccess;
+            if (cudaStreamSynchronize(d.st) != cudaSuccess) ok = false;
+        }
+        if (hit && lane_refuse && di == 1) ok = false;
         d.ar_seq = ar;
         d.q_fin_n = qn;
         d.q_fin_on = qp;
@@ -28701,6 +28715,7 @@ struct Model::Impl {
                   std::string& err, int snap, int* nsel, const void*& ckv, cudaStream_t s_ = nullptr,
                   cudaEvent_t qev = nullptr, bool skip_indexer = false,
                   const ds4_lane_pipe::Half* half = nullptr) {
+        const bool dry = half && graphs::t_mode == graphs::Mode::kFill;
         const int original = r0 + (half ? half->row : 0);
         cudaStream_t s = s_ != nullptr ? s_ : d.st;   // (MAYA_DS4_ATTN_OL: the chain on st2 beside the q side)
         const int D = g.dim, HD = g.hd;
@@ -28734,7 +28749,7 @@ struct Model::Impl {
                             err = "DS4_DECODE_TRIM: the latent copy refused";
                             return false;
                         }
-                    } else
+                    } else if (!dry)
                         CK(cudaMemcpyAsync(d.latent, ckr, (size_t) T * HD * 4, cudaMemcpyDeviceToDevice, s));
                 } else {
                     if (spec_win && l.c_snap != nullptr) {   // to replay the accepted rows if drafts are rejected
@@ -28766,7 +28781,7 @@ struct Model::Impl {
                                 err = "DS4_DECODE_TRIM: the snapshot copies refused";
                                 return false;
                             }
-                        } else {
+                        } else if (!dry) {
                             if (save) {
                                 CK(cudaMemcpyAsync(sn, A.c_kv, ns, cudaMemcpyDeviceToDevice, s));
                                 CK(cudaMemcpyAsync(sn + (size_t) R * HD, A.c_score, ns, cudaMemcpyDeviceToDevice, s));
@@ -29359,6 +29374,9 @@ struct Model::Impl {
         // (DS4_HC_FUSE: a decoded token's split and norm in one launch on st, so its mixes are not beside it; =2 a
         // window's rows too)
         const bool fuse = hc_fuse && !l.mtp && (T == 1 || (hc_fuse_win && T <= kWin));
+        // A split fill journals launches, but must not submit copies,
+        // alter compressor backups or record events before the TP barrier.
+        const bool dry = half && graphs::t_mode == graphs::Mode::kFill;
         const bool hs = hc_side() && !fuse;   // (the mixes on st2)
         cudaStream_t hcs = hs ? d.st2 : s;
         const bool ms = !fuse && hc_mix_split_on(hs, T);   // (DS4_HC_MIX_SPLIT: hc_mix + hc_split in one launch)
@@ -29386,11 +29404,11 @@ struct Model::Impl {
             const size_t per = (size_t) cols * (ehd + ehd / 32);
             eg_finish(*eg_win[(size_t) l.eg]);   // (asked for when the window began)
             uint8_t* src = h_eg + ((size_t) l.eg * eg_cap + (half ? half->row : 0)) * per;
-            for (int t = 0; t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
+            for (int t = 0; !dry && t < T; ++t)   // [token][rows | scales] -> [all rows][all scales]
                 CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * ehd, src + (size_t) t * per, (size_t) cols * ehd,
                                    cudaMemcpyHostToDevice, s));
             uint8_t* sc = d.eg_rows + (size_t) T * cols * ehd;
-            for (int t = 0; t < T; ++t)
+            for (int t = 0; !dry && t < T; ++t)
                 CK(cudaMemcpyAsync(sc + (size_t) t * cols * (ehd / 32), src + (size_t) t * per + (size_t) cols * ehd,
                                    (size_t) cols * (ehd / 32), cudaMemcpyHostToDevice, s));
             engram_dequant(d.eg_rows, sc, T * cols, ehd, d.eg_x, s, (int) eg_q6k[(size_t) l.eg]);
@@ -29400,7 +29418,7 @@ struct Model::Impl {
         // attention
         // (hc_side: hc_mix + hc_split on st2 beside the attention - the pre norm takes the lagged pre, a_post / a_comb /
         // a_pre are read from the attention's hc_post on, where st waits for them)
-        if (hs) {
+        if (hs && !dry) {
             CK(cudaEventRecord(d.hc_go, s));
             CK(cudaStreamWaitEvent(d.st2, d.hc_go, 0));
         }
@@ -29433,7 +29451,7 @@ struct Model::Impl {
         } else {
             if (!ms)
                 hc_split(d.mix, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps, T, d.a_pre, d.a_post, d.a_comb, hcs);
-            if (hs) CK(cudaEventRecord(d.hc_done, d.st2));
+            if (hs && !dry) CK(cudaEventRecord(d.hc_done, d.st2));
             hc_pre_norm(d.h, d.pre, l.attn_norm, D, H, T, g.eps, d.x, s);
         }
         prof_mark(d, 8);   // (DS4_PROF: the hc entry / engram before the attention's inputs)
@@ -29524,7 +29542,7 @@ struct Model::Impl {
                 j[gi] = job(l.wo_a[gi], d.o + (size_t) gi * per, d.oa + (size_t) gi * g.o_lora, T, HQ, (size_t) OG * g.o_lora);
             if (!mv_n(d, j, OG, err)) return false;
             if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
-        } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
+        } else if (!dry) CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
         bool ap = false;   // (DS4_AR_POST: hc_post done in the all-reduce)
         if (nm > 1) {
             // (DS4_HIP_PEER_AR_DECODE: a window the peer pool takes goes there - its kernel sums alone, hc_post below)
@@ -29540,7 +29558,7 @@ struct Model::Impl {
             } else
                 window_allreduce(d, d.ao, T * D, mi, ag, s);
         }
-        if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
+        if (hs && !dry) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
         ablate(d, d.ao, T, wp, s);
         if (!ap) hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
@@ -29548,7 +29566,7 @@ struct Model::Impl {
         prof_mark(d, 1);
         // the MoE
         // (the same beside the MoE: f_post / f_comb / f_pre are read from its hc_post on)
-        if (hs) {
+        if (hs && !dry) {
             CK(cudaEventRecord(d.hc_go, s));
             CK(cudaStreamWaitEvent(d.st2, d.hc_go, 0));
         }
@@ -29576,7 +29594,7 @@ struct Model::Impl {
         else {
             if (!ms)
                 hc_split(d.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, d.f_pre, d.f_post, d.f_comb, hcs);
-            if (hs) CK(cudaEventRecord(d.hc_done, d.st2));
+            if (hs && !dry) CK(cudaEventRecord(d.hc_done, d.st2));
             hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
         }
         const gg::PreQ8* ffn_q8 = fuse && hc_fuse_win && hc_q8 ? &xq8 : nullptr;   // (the shared expert's w1 / w3)
@@ -29811,8 +29829,8 @@ struct Model::Impl {
             if (pending) {
                 // Join before the next half reuses the side stream's mix
                 // scratch. The pending combine reads only its own rows.
-                if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
-                if (!fuse) CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
+                if (hs && !dry) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
+                if (!dry && !fuse) CK(cudaMemcpyAsync(d.pre, d.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
                 return true;
             }
             if (nm > 1) window_allreduce(d, d.moe_out, T * D, mi, ag, s);
@@ -31333,8 +31351,9 @@ bool Model::lane_pipe_check(std::string& err) {
         Impl& p;
         int mode;
         bool graphs;
-        ~Restore() { p.lane_pipe = mode; p.graphs_arm(graphs); }
+        ~Restore() { p.lane_pipe = mode; p.lane_refuse = false; p.graphs_arm(graphs); }
     } restore{p, p.lane_pipe, p.graphs_armed};
+    const auto before = p.st;
     graphs_arm(false);
     p.lane_pipe = 0;
     std::vector<uint8_t> slot;
@@ -31360,7 +31379,12 @@ bool Model::lane_pipe_check(std::string& err) {
             std::vector<int> drafts(greedy.begin(), greedy.begin() + n - 1);
             if (keep < n) drafts[keep - 1] = (drafts[keep - 1] + 1) % vocab();
             Result result[2];
-            for (int mode = 0; mode < 2; ++mode) {
+            // Compare against the unsplit state on first use and a real
+            // cache hit. Once, force a refusal after both ranks prepared,
+            // then require a fresh capture and another successful replay.
+            const int passes = !p.lane_graphs ? 2 : n == kWin && keep == n ? 6 : 3;
+            for (int pass = 0; pass < passes; ++pass) {
+                const int mode = pass > 0;
                 // Seed writes can outlive the head on another GPU. Order
                 // them before slot_load's default-stream copies, then
                 // finish those copies before the non-blocking streams read.
@@ -31374,8 +31398,24 @@ bool Model::lane_pipe_check(std::string& err) {
                     CK(cudaStreamSynchronize(nullptr));
                 }
                 p.lane_pipe = mode;
+                p.lane_refuse = pass == 3;
+                p.graphs_armed = mode && p.lane_graphs;
+                const auto prev = p.st;
                 Result& r = result[mode];
                 if (!verify(y, drafts, 0, 1, 0, 0, 0, 0, r.accepted, r.next, err)) return false;
+                p.graphs_armed = false;
+                p.lane_refuse = false;
+                if (mode && p.lane_graphs) {
+                    const bool captured = p.st.lane_graph_captures == prev.lane_graph_captures + 1;
+                    const bool replayed = p.st.lane_graph_replays == prev.lane_graph_replays + 1;
+                    const bool refused = p.st.lane_graph_invalidations == prev.lane_graph_invalidations + 1 &&
+                                         p.st.lane_graph_fallbacks == prev.lane_graph_fallbacks + 1;
+                    if (!(pass == 3 ? refused : pass == 4 ? captured : pass == 1 ? captured || replayed : replayed)) {
+                        err = "missing split graph coverage at width " + std::to_string(n) +
+                              ", pass " + std::to_string(pass) + " (check prompt length, GRAPHS and COPY_IDLE)";
+                        return false;
+                    }
+                }
                 if (!!p.wplan.lane_cut != !!mode) {
                     err = "requested schedule did not run (check TP2, GGUF and incompatible options)";
                     return false;
@@ -31391,19 +31431,28 @@ bool Model::lane_pipe_check(std::string& err) {
                     r.taps.assign(p.h_taps, p.h_taps + count);
                 }
                 if (!step(r.next, true, err) || !logits(r.after) || r.after.size() != (size_t) vocab()) return false;
-            }
-            if (result[0].next != result[1].next ||
-                (!result[0].taps.empty() && std::memcmp(result[0].taps.data(), result[1].taps.data(),
-                                                       result[0].taps.size() * sizeof(float))) ||
-                std::memcmp(result[0].rows.data(), result[1].rows.data(), result[0].rows.size() * sizeof(float)) ||
-                std::memcmp(result[0].after.data(), result[1].after.data(), result[0].after.size() * sizeof(float))) {
-                err = "logits, drafter taps or tokens differ at width " + std::to_string(n) + ", keep " + std::to_string(keep);
-                return false;
+                if (!mode) continue;
+                if (result[0].next != result[1].next ||
+                    (!result[0].taps.empty() && std::memcmp(result[0].taps.data(), result[1].taps.data(),
+                                                           result[0].taps.size() * sizeof(float))) ||
+                    std::memcmp(result[0].rows.data(), result[1].rows.data(), result[0].rows.size() * sizeof(float)) ||
+                    std::memcmp(result[0].after.data(), result[1].after.data(), result[0].after.size() * sizeof(float))) {
+                    err = "logits, drafter taps or tokens differ at width " + std::to_string(n) + ", keep " + std::to_string(keep);
+                    return false;
+                }
             }
             ++cases;
             rows += n + 1;
         }
     }
+    if (p.lane_graphs)
+        std::fprintf(stderr, "lane pipe check: captures=%lld replays=%lld invalidations=%lld fallbacks=%lld "
+                             "launches=%lld (one deliberate refusal)\n",
+                     (long long) (p.st.lane_graph_captures - before.lane_graph_captures),
+                     (long long) (p.st.lane_graph_replays - before.lane_graph_replays),
+                     (long long) (p.st.lane_graph_invalidations - before.lane_graph_invalidations),
+                     (long long) (p.st.lane_graph_fallbacks - before.lane_graph_fallbacks),
+                     (long long) (p.st.lane_graph_launches - before.lane_graph_launches));
     std::fprintf(stderr, "lane pipe check: %d cases, %d logit rows bit-identical including continuation\n", cases, rows);
     return true;
 }
@@ -31531,7 +31580,8 @@ unsigned Model::graphs_windows() const {
 #endif
 }
 void Model::save_profile() const { p_->save_profile(); }
-void Model::lane_bench_mode(int min_rows) {
+void Model::lane_bench_mode(int min_rows, bool eager) {
+    p_->lane_eager = eager;
     p_->lane_min_rows = std::max(2, min_rows);
     p_->lane_pipe = min_rows > 0 ? 1 : 0;
 }

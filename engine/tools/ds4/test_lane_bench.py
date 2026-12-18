@@ -8,8 +8,8 @@ import lane_bench
 
 
 class DriverTest(unittest.TestCase):
-    def run_script(self, commands, results):
-        proc = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO("READY slots=2\n" + results))
+    def run_script(self, commands, results, ready="READY slots=2"):
+        proc = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO(ready + "\n" + results))
         log = io.StringIO()
         with redirect_stdout(log):
             status = lane_bench.drive(proc, ["0,1", "0,2"], commands.splitlines())
@@ -32,6 +32,32 @@ class DriverTest(unittest.TestCase):
             "IDS 12\nIDS 13\nreport\nDONE min_rows=3 solo_splits=4 pair_splits=3\n")
         self.assertEqual(status, 0)
         self.assertEqual(rows[1]["details"], ["report"])
+
+    def test_eager_and_replay_same_engine(self):
+        result = "SOLO tps=10\nIDS 42\nDONE min_rows=2 solo_splits=2 pair_splits=0 "
+        status, sent, rows = self.run_script(
+            "SOLO 1 32 0 2e,2g",
+            result + "eager=1 graph_launches=0\n" + result + "eager=0 graph_launches=320 replays=1\n")
+        self.assertEqual(status, 0)
+        self.assertEqual(sent, "SOLO 2 32 0 0,1 eager\nSOLO 2 32 0 0,1\n")
+        self.assertTrue(rows[2]["covered"])
+
+    def test_pair_requires_pair_replay(self):
+        for counters in ("graph_launches=0", "graph_launches=160 replays=1 pair_replays=0"):
+            status, _, rows = self.run_script(
+                "PAIR 2 16 0 2g",
+                "IDS 12\nIDS 13\nDONE min_rows=2 solo_splits=2 pair_splits=3 " + counters + "\n")
+            self.assertEqual(status, 1)
+            self.assertFalse(rows[1]["covered"])
+
+    def test_fly_checks_draft_outputs_without_logging_ids(self):
+        result = ("IDS 12\nIDS 13\n" + "FLY_IDS 100 101\n" * 6 +
+                  "DONE min_rows=2 solo_splits=3 pair_splits=2\n")
+        status, _, rows = self.run_script(
+            "PAIR 2 4 0 2,2", result + result.replace("101", "102", 1), "READY slots=2 fly=1")
+        self.assertEqual(status, 1)
+        self.assertFalse(rows[2]["same"])
+        self.assertNotIn("IDS", str(rows))
 
     def test_bad_input_and_recovery(self):
         status, sent, rows = self.run_script(

@@ -270,7 +270,7 @@ public:
     /// CLI test only. Compare split and unsplit verify windows from one saved prompt.
     bool lane_pipe_check(std::string& err);
     /// Test protocol only, between requests. Zero disables splitting.
-    void lane_bench_mode(int min_rows);
+    void lane_bench_mode(int min_rows, bool eager = false);
     /// The DSpark drafter's blocks (the pack's mtp.* tensors) are loaded: false for a pack without them or --dspark none
     bool has_drafter() const;
     /// The last draft()'s drafts were drawn from the drafter's distribution (DS4_DSPARK_SAMPLE=1), not its argmax

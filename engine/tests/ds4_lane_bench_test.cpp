@@ -15,6 +15,10 @@ int main() {
     assert(ok("SOLO 16 239 0.30 1", 2));
     assert(!ok("SOLO 2 240 0.3 1"));
     assert(ok("PAIR 2 128 0 0,7", 2) && r.pair);
+    assert(ok("PAIR 2 128 0 0,7 eager", 2) && r.pair && r.eager);
+    assert(!ok("PAIR 2 128 0 0,7 eager eager", 2));
+    assert(!ok("SOLO 0 32 0 0,7 eager"));
+    assert(ok("SOLO 2 32 0 0,7") && !r.eager);
     assert(!ok("PAIR 2 128 0 0,7"));
     assert(!ok("PAIR 2 129 0 0,7", 2));
     assert(!ok("PAIR 2 48 0.3 1", 2));

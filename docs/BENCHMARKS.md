@@ -66,8 +66,8 @@ In production (from 21:26 UTC, two real coding agents, engine log): two answers 
 49–55 ms, CPU share of expert calls ~10 %. Single answers right after the boot (expert cache still cold)
 37–66 tok/s.
 
-Outputs were token-identical in all 58 runs; draft acceptance was identical between modes. Split windows run
-without CUDA graph replay (#12). `min_rows` 3–5 gave similar results to 2, 6 was worse.
+Outputs were token-identical in all 58 runs. Draft acceptance was identical between modes.
+These measurements used eager split windows and predate the graph experiment (#12). `min_rows` 3–5 gave similar results to 2, 6 was worse.
 
 In a historical
 sample of 384 nonempty CPU lane requests, 2,807 picks formed 2,026 entries
@@ -86,8 +86,8 @@ to predict the extra work of a split.
   The final two combines drain before the head. This keeps K/V writes causal,
   uses the original CPU sum before the TP reduction and reuses window buffers.
   Single-row and prompt windows stay on the original path.
-- Applies to CUDA GGUF, one TP2 group, up to two runs. Split windows bypass
-  graph replay. Helper GPUs, remote parts, lane parity, late CPU addition,
+- Applies to CUDA GGUF, one TP2 group, up to two runs. Split windows run eagerly
+  unless the separate graph experiment below is enabled. Helper GPUs, remote parts, lane parity, late CPU addition,
   adaptive disk skipping, ablation, stage profiling and certain debug checks
   or dumps bypass the prototype. Confirm the first-window activation message
   in each process. The setting is read at startup, with the `MAYA_` prefix
@@ -116,6 +116,67 @@ and seeds, and the same routing and cache settings. Record accepted tokens,
 wall time per round, CPU lane time and throughput separately for solo and pairs.
 Compare against eager and normal graph-enabled controls. A hang, a different
 logit, missing coverage or a throughput regression blocks adoption.
+
+### Split CUDA graphs on two V100s
+
+Issue [#12](https://github.com/luis-7654/voltaseek/issues/12) is experimental.
+Set `MAYA_DS4_LANE_PIPE_GRAPHS=1` (fallback `DS4_LANE_PIPE_GRAPHS=1`) in
+addition to the pipeline and CUDA graphs. Only a literal `1` opts in.
+Unset it or set it to `0` to keep split windows eager. The ordinary graph
+path remains available. No split graph speedup or GPU parity is established yet.
+
+Each member stream captures the attention, routing, mailbox publication
+and GPU experts for one half of one layer. Before submitting either rank,
+the engine prepares **all** posts for both ranks. A cache hit recomputes
+the current positions, collective generations, routing pointers and mailbox
+slots. Replay uses the original A/B order. Taps, waits for CPU replies,
+combines, the MoE reductions, residuals and the head stay eager. A refusal
+before dispatch drops the whole batch and runs the same split eagerly with
+the reserved sequences. A submission error after dispatch can strand a peer
+at a collective, so the engine exits with status 3 without retrying.
+
+Split and ordinary windows share the `MAYA_DS4_GRAPHS_WINS` limit. A split
+bucket includes the cut, width, slot binding, ordered conversation IDs,
+single/multi and speculative modes, live tuning generation, and each
+layer's compressor completions on **each** side and mailbox presence.
+Keep spare VRAM for graph instantiation. Both halves must start at position
+64 or later. Use `DS4_COPY_IDLE=0` and leave direct peer decode, early
+routing copies, synchronous decode and PCIe window streaming off. A
+refused refill invalidates the bucket. Three failed captures or repeated
+invalidations beyond the graph recap limit disable split graphs for the
+model. Use `MAYA_DS4_GRAPHS_DEBUG=1` only for diagnosis.
+
+#### GPU verification
+
+On isolated hardware, use a text prompt of at least 69 tokens in `$IDS`
+(the second prompt loses five tokens), DSpark weights and a fixed placement.
+Run with no competing GPU jobs. Give each command an external time limit.
+Repeat around ring boundaries and on a long prompt that activates the sparse
+indexer. Keep the same reserve, profile, route settings and CPU affinity.
+
+```bash
+export MAYA_DS4_LANE_PIPE=1 MAYA_DS4_GRAPHS=1 MAYA_DS4_GRAPHS_WINS=20
+export DS4_COPY_IDLE=0 MAYA_DS4_FLY_WINDOW=0
+common=(--pack "$PACK" --gpus 0,1 --tp 2 --dspark on --profile-readonly --no-expert-cache)
+for replay in 0 1; do
+  export MAYA_DS4_LANE_PIPE_GRAPHS=$replay
+  timeout -k 30s 30m maya-ds4 "${common[@]}" --ids "@$IDS" --lane-pipe-check || exit 1
+  timeout -k 30s 30m maya-ds4 "${common[@]}" --ids "@$IDS" --parallel 2 --multi-check --n 128 || exit 1
+done
+```
+
+With the experiment on, `--lane-pipe-check` compares the unsplit eager
+reference against the first split run and an actual replay on every case.
+It also forces one refusal on rank 1 after refill at width 16, checks the
+eager result and requires recapture followed by reuse. Expect 57 cases,
+590 unique logit rows, one deliberate invalidation and one fallback.
+`--multi-check` requires ordinary paired replays and, with DSpark,
+speculative paired replays. With at least 25 output tokens and DSpark it
+also varies the cut at fixed width four, reverses slot order and forces
+rejections. Require 48 matching rows and asymmetric hits in both orders,
+bitwise equal ordinary logits and equal tokens in all exact passes. Repeat with eight buckets to exercise eviction and
+run a long mixed-width soak. Any unexpected fallback, hang, missing coverage
+or output drift needs investigation before interpreting throughput.
 
 ### Resident TP2 benchmark
 
@@ -164,6 +225,43 @@ solo/paired logits and reports aggregate rates in details. Use trusted local
 input only. The raw engine protocol is `SOLO|PAIR min_rows tokens confidence ids`
 (one width per line), with READY at startup, IDS and DONE per successful run,
 ERROR on invalid input, and QUIT or EOF to unload.
+
+#### Measuring split reuse
+
+Run after the exact checks above. Use prompts that exercise drafting and
+reach both halves past position 64. Plain widths retain their usual meaning.
+The driver accepts `2e` to force eager splitting without flushing caches
+(raw protocol suffix ` eager`) and `2g` to require an actual replay on the
+graph-enabled engine. A PAIR requires a two-conversation hit. Use the same
+engine for every width in a block. Discard each warm-up line before
+aggregating the following balanced runs. Repeat for several prompt lines.
+
+```bash
+export MAYA_DS4_LANE_PIPE_GRAPHS=1
+for fly in 0 1; do
+  MAYA_DS4_FLY_WINDOW=$fly timeout -k 30s 30m python3 engine/tools/ds4/lane_bench.py prompts.ids \
+    maya-ds4 "${common[@]}" --parallel 2 --lane-bench >"split-$fly.jsonl" <<'EOF' || exit 1
+SOLO 1 192 0.30 0,2e,2g
+SOLO 1 192 0.30 0,2e,2g,2g,2e,0,2g,2e,0,0,2e,2g
+PAIR 1 128 0 0,2e,2g
+PAIR 1 128 0 0,2e,2g,2g,2e,0,2g,2e,0,0,2e,2g
+QUIT
+EOF
+done
+```
+
+Compare `0` with `2g` for the whole pipeline and `2e` with `2g` for the
+incremental graph effect. Check `same` and `covered` on every line. Inspect
+`captures`, `replays`, `pair_replays` (a subset), `invalidations`, `evictions`,
+`fallbacks` and `graph_launches`. These count split windows except for
+evicted buckets and individual launches (four per layer per graph window).
+A cold capture alone does not count as a replay. PAIR includes the solo
+reference and both draft schedules. Report rates by schedule alongside
+draft counts, hit rate and peak VRAM. FLy can change answers, so keep its
+results separate. For FLy PAIR the raw protocol also returns six `FLY_IDS`
+lines. The driver checks the two slots of each draft schedule across modes
+in memory and omits the IDs from JSON. Ordinary paired logits are still
+checked against solo logits. Use FLy off for the exact acceptance gate.
 
 ## Lane census (where the CPU lane's time goes)
 
