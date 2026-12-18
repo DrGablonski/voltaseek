@@ -3,7 +3,8 @@
 //
 //   ds4_lane_bench --replay <profile> [--seed S] [--steps N] [--layers-max M] [--experts-per-layer P] [--parts 1|2]
 //       [--threads T] [--warmup-s W] [--abba "<armA>;<armB>" --rounds R] [--check] [--json out.jsonl]
-//       [--recode iq1x|iq1_lut|none --recode-mb B --recode-policy prof] [--spin-us U]
+//       [--recode iq1x|iq1_lut|none --recode-mb B | --recode-pct P --recode-policy prof|gain [--recode-gain gain.csv]
+//       [--recode-horizon STEPS] [--recode-seed S]] [--job-rows GU,DN] [--act-local] [--spin-us U]
 //
 // What is replayed: per step, per profile layer, the layer's lane calls (its lane calls / the profile's steps, a fraction
 // by a seeded draw); per call its experts (the profile's experts-a-call histogram), per expert its tokens (tokens-an-
@@ -30,12 +31,21 @@
 // A/B: --abba "<armA>;<armB>" (an arm: name=value, ... of the live switches iq_cpu_live_set knows; unnamed ones stay on
 // their environment) replays the identical step sequence in segments A B B A, then B A A B, per round, after the warm-up.
 // Every segment's outputs are hashed: the arms must agree to the bit or the run aborts (exit 3).
+//
+// Recode policy (which pool experts get recoded copies within --recode-mb, or --recode-pct of what every candidate needs):
+// `prof` is the engine's preload (heat-ranked, both roles of an expert); `gain` is src/ds4/ds4_recode_plan.hpp's plan
+// (MAYA_DS4_Q4X_PLAN=gain): gate+up and down copies chosen separately by measured time saved per byte, from the built-in gain
+// table or --recode-gain <csv> (ds4_lane_bench --gain-calibrate writes one), credited over --recode-horizon decode steps.
+// --act-local (bench only, --parts 2): node 1's jobs read their own copy of the quantized x and h rows instead of node 0's (the
+// engine's: one buffer, first touched by the caller on node 0) - the remote-activation sensitivity.  --recode-seed S: the heat the policy sees is the seed S's (default: the replay's own), so the replay's hot set can have moved
+// since the cache was built.  --job-rows GU,DN (bench only): fixed rows a gate+up / down job instead of lane_rows() - the job-size sensitivity.
 #pragma once
 
 #include "../src/ds4/ds4_gguf_cpu.hpp"
 #include "../src/ds4/ds4_lane_wave.hpp"
 #include "../src/ds4/ds4_os.hpp"
 #include "../src/ds4/ds4_pool.hpp"
+#include "../src/ds4/ds4_recode_plan.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -61,6 +71,9 @@
 namespace maya::ds4::replay {
 
 namespace gg = maya::ds4::gguf;
+namespace rp = maya::ds4::recode_plan;
+
+constexpr size_t kNoRc = ~(size_t) 0;
 
 constexpr int E = 5120, FF = 2304;   // DeepSeek-V4.1-Flash's model dim and expert width
 constexpr int kMaxTok = gg::kMxCpuMaxN;
@@ -229,22 +242,25 @@ struct Pair {
     size_t gr = 0, dr = 0, part_bytes = 0;
     std::vector<uint8_t*> raw;   // per part: P experts of part_bytes
     int gu_kind = 0, dn_kind = 0;
-    size_t gu_half = 0, dn_half = 0, rc_slot_bytes = 0;
-    std::vector<int> rc_idx;           // pool slot -> index of its recoded copy (-1: none)
+    size_t gu_half = 0, dn_half = 0, rc_slot_bytes = 0;   // (rc_slot_bytes: both roles, one part)
+    std::vector<size_t> rc_off;        // pool slot -> offset of its recoded copy in a part's slab (kNoRc: none)
+    std::vector<uint8_t> rc_has_gu, rc_has_dn;   // pool slot -> which roles the copy holds (gate+up first, then down)
     std::vector<uint8_t*> rc_base;     // per part
+    size_t rc_used = 0;                // bytes a part's slab holds
     int rc_n = 0;
     std::vector<uint64_t> heat;        // per slot: the layers' call counts it carries
+    std::vector<double> rate;          // per slot: lane entries a decode step it carries (the plan's rate)
+    std::vector<rp::NtHist> nt_hist;   // per slot: its entries' tokens (the plan's histogram)
     size_t blob() const { return 2 * (size_t) FF * gr + (size_t) E * dr; }
     const uint8_t* mat(int slot, int X, int r, int NH) const {   // part X's rows of gate (0), up (1), down (2)
         const size_t g = (size_t) (FF / NH) * gr;
         return raw[(size_t) X] + (size_t) slot * part_bytes + (r == 0 ? 0 : r == 1 ? g : 2 * g);
     }
     const uint8_t* rc_gu(int slot, int X) const {
-        return rc_idx[(size_t) slot] < 0 ? nullptr : rc_base[(size_t) X] + (size_t) rc_idx[(size_t) slot] * rc_slot_bytes;
+        return rc_has_gu[(size_t) slot] ? rc_base[(size_t) X] + rc_off[(size_t) slot] : nullptr;
     }
     const uint8_t* rc_dn(int slot, int X) const {
-        const uint8_t* p = rc_gu(slot, X);
-        return p == nullptr ? nullptr : p + (gu_kind ? 2 * gu_half : 0);
+        return rc_has_dn[(size_t) slot] ? rc_base[(size_t) X] + rc_off[(size_t) slot] + (rc_has_gu[(size_t) slot] ? 2 * gu_half : 0) : nullptr;
     }
 };
 
@@ -254,25 +270,57 @@ struct RcCand {
     uint64_t heat = 0;
     double weight = 1.0;   // (the engine's preload: iq1x / iq1_lut layers x 2.5, the others x 1.0)
     size_t need = 0;       // bytes of the recoded copies, all parts
+    // the gain policy's roles: kind (0: none), bytes (all parts), 256-weight blocks on one node; entries a decode step, their tokens
+    int gu_kind = 0, dn_kind = 0;
+    size_t gu_need = 0, dn_need = 0;
+    uint64_t gu_blocks = 0, dn_blocks = 0;
+    double rate = 0.0;
+    rp::NtHist hist;
+};
+struct RcPick {
+    int cand = 0;
+    bool gu = false, dn = false;
 };
 // "prof": the engine's preload (q4x_init, ds4_model.cu ~L3026): score = (heat + 1) x weight, greedy by score until the
-// budget (an entry that does not fit is skipped, the next tried).  A `gain` policy plugs in here.
-inline std::vector<int> choose_recode(const std::vector<RcCand>& cand, uint64_t budget, const std::string& policy, std::string& err) {
-    std::vector<int> order((size_t) cand.size());
-    for (size_t i = 0; i < order.size(); ++i) order[i] = (int) i;
+// budget (an entry that does not fit is skipped, the next tried), both roles of a pick.  "gain": ds4_recode_plan.hpp's plan
+// (MAYA_DS4_Q4X_PLAN=gain) over the roles, `info` its summary.
+inline std::vector<RcPick> choose_recode(const std::vector<RcCand>& cand, uint64_t budget, const std::string& policy,
+                                         const rp::GainTable& table, int nodes, rp::Result* info, std::string& err) {
+    std::vector<RcPick> chosen;
+    if (policy == "gain") {
+        std::vector<rp::Item> items;
+        std::vector<rp::NtHist> hists;
+        for (size_t ci = 0; ci < cand.size(); ++ci) {
+            const RcCand& c = cand[ci];
+            hists.push_back(c.hist);
+            if (c.gu_kind && c.gu_need) items.push_back({c.pair, c.slot, rp::kGu, c.gu_kind, c.gu_need, c.gu_blocks, c.rate, (int) ci});
+            if (c.dn_kind && c.dn_need) items.push_back({c.pair, c.slot, rp::kDn, c.dn_kind, c.dn_need, c.dn_blocks, c.rate, (int) ci});
+        }
+        rp::Params pp;
+        pp.budget = budget, pp.nodes = nodes;
+        const rp::Result r = rp::plan(table, items, hists, pp);
+        if (info != nullptr) *info = r;
+        for (const rp::Pick& pk : rp::merge_roles(items, r.chosen)) {   // (the candidates are in (pair, slot) order)
+            const auto it = std::lower_bound(cand.begin(), cand.end(), std::make_pair(pk.layer, pk.expert),
+                                             [](const RcCand& c, const std::pair<int, int>& k) { return std::make_pair(c.pair, c.slot) < k; });
+            chosen.push_back({(int) (it - cand.begin()), pk.gu, pk.dn});
+        }
+        return chosen;
+    }
     if (policy != "prof") {
-        err = "unknown --recode-policy " + policy + " (prof)";
+        err = "unknown --recode-policy " + policy + " (prof, gain)";
         return {};
     }
+    std::vector<int> order((size_t) cand.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = (int) i;
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
         return ((double) cand[(size_t) a].heat + 1.0) * cand[(size_t) a].weight > ((double) cand[(size_t) b].heat + 1.0) * cand[(size_t) b].weight;
     });
-    std::vector<int> chosen;
     uint64_t used = 0;
     for (int i : order)
         if (cand[(size_t) i].need > 0 && used + cand[(size_t) i].need <= budget) {
             used += cand[(size_t) i].need;
-            chosen.push_back(i);
+            chosen.push_back({i, cand[(size_t) i].gu_kind != 0, cand[(size_t) i].dn_kind != 0});
         }
     return chosen;
 }
@@ -300,7 +348,8 @@ struct LayerRun {
     const PLayer* p = nullptr;
     int pair = 0, P = 0;
     Cdf K, G, R, H;
-    std::vector<int> perm;   // heat rank -> pool slot
+    std::vector<int> perm;       // heat rank -> pool slot
+    std::vector<int> perm_plan;  // the same for the recode policy's view of the heat (--recode-seed: the hot set the cache was built for)
 };
 
 inline Seq generate(const std::vector<LayerRun>& L, uint64_t seed, int steps, uint64_t prof_steps) {
@@ -453,6 +502,8 @@ struct Exec {
     Busy busy[128];
     std::vector<std::atomic<uint64_t>> ent_gu, ent_dn;
     long jobs_env = 0;
+    int rows_gu = 0, rows_dn = 0;   // (--job-rows: fixed rows a gate+up / down job; 0: lane_rows())
+    uint8_t* aq_n1 = nullptr;       // (--act-local: node 1's own copy of the quantized x and h rows; its jobs read these)
     bool wave = false;
 
     void init(const Seq& s) {
@@ -482,7 +533,7 @@ struct Exec {
         const Pair& pr = (*pairs)[(size_t) lr.pair];
         const gg::IqCpu& fm = pr.fm;
         const int NH = lane->NH, FFh = FF / NH, Eh = E / NH, ne = (int) cp.ents.size();
-        const int RB = lane_rows(FFh, ne, 8, 4, 96), RD = lane_rows(Eh, ne, 8, 8, 96);   // rows a job: gate / up, down
+        const int RB = rows_gu > 0 ? rows_gu : lane_rows(FFh, ne, 8, 4, 96), RD = rows_dn > 0 ? rows_dn : lane_rows(Eh, ne, 8, 8, 96);   // rows a job: gate / up, down
         const int GB = (FFh + RB - 1) / RB, DB = (Eh + RD - 1) / RD;
         std::vector<int> ord((size_t) ne), slot0((size_t) ne);
         int ntok = 0, sl = 0;
@@ -500,6 +551,7 @@ struct Exec {
         auto xrow = [&](int t) { return bank.data() + (size_t) ((cp.xseed + (uint32_t) t * 7u) % 64u) * E; };
         const double c0 = now_ms();
         for (int t = 0; t < ntok; ++t) gg::iq_cpu_quant(fm.gu_act, xrow(t), E, a + (size_t) t * E * 4);   // (each token's x once)
+        if (aq_n1 != nullptr) std::memcpy(aq_n1, a, (size_t) ntok * E * 4);   // (--act-local: node 1's copy of the x rows, counted as x-quant)
         const double c1 = now_ms();
         rec.xq = c1 - c0;
 
@@ -529,8 +581,9 @@ struct Exec {
             const int r0 = (j % GB) * RB, r1 = std::min(FFh, r0 + RB);   // (rows of part X)
             const void* ap[kMaxTok];
             float* hp[kMaxTok];
+            const uint8_t* ab = X == 1 && aq_n1 != nullptr ? aq_n1 : a;
             for (int i = 0; i < en.n; ++i) {
-                ap[i] = a + (size_t) i * E * 4;
+                ap[i] = ab + (size_t) i * E * 4;
                 hp[i] = xhd.data() + (size_t) (slot0[(size_t) ei] + i) * FF + (size_t) X * FFh;
             }
             const uint8_t* q4g = rc_on && use_gu_kind(pr.gu_kind, en.n) ? pr.rc_gu(en.slot, X) : nullptr;
@@ -546,6 +599,11 @@ struct Exec {
                 gg::iq_cpu_quant(fm.d_act, xhd.data() + (size_t) (slot0[(size_t) ei] + i) * FF, FF,
                                  a + (size_t) (kMaxTok + slot0[(size_t) ei] + i) * E * 4);
         }
+        if (aq_n1 != nullptr) {   // (--act-local: node 1's copy of the h rows: slots' rows past the window)
+            int slots = 0;
+            for (const Ent& en : cp.ents) slots += en.n;
+            std::memcpy(aq_n1 + (size_t) kMaxTok * E * 4, a + (size_t) kMaxTok * E * 4, (size_t) slots * E * 4);
+        }
         rec.hq = now_ms() - h0;
         // step 2: entry ord[j / DB]'s down band j % DB
         timed(1, ne * DB, ent_dn, [&](int X, int j) {
@@ -554,8 +612,9 @@ struct Exec {
             const int r0 = (j % DB) * RD, r1 = std::min(Eh, r0 + RD);
             const void* hp[kMaxTok];
             float* yp[kMaxTok];
+            const uint8_t* ab = X == 1 && aq_n1 != nullptr ? aq_n1 : a;
             for (int i = 0; i < en.n; ++i) {
-                hp[i] = a + (size_t) (kMaxTok + slot0[(size_t) ei] + i) * E * 4;
+                hp[i] = ab + (size_t) (kMaxTok + slot0[(size_t) ei] + i) * E * 4;
                 yp[i] = yd.data() + (size_t) (slot0[(size_t) ei] + i) * E + (size_t) X * Eh;
             }
             const uint8_t* q4d = rc_on && pr.dn_kind ? pr.rc_dn(en.slot, X) : nullptr;
@@ -630,16 +689,18 @@ inline std::string json_str(const std::string& s) {
 
 // ---- main ----
 inline int replay_main(int argc, char** argv) {
-    std::string profile_path, abba, json_path, recode = "none", rc_policy = "prof";
-    uint64_t seed = 1;
+    std::string profile_path, abba, json_path, recode = "none", rc_policy = "prof", rc_gain, job_rows;
+    uint64_t seed = 1, plan_seed = 0;
+    bool have_plan_seed = false;
     int steps = 100, layers_max = 0, P = 0, parts = 1, threads = 0, rounds = 1, spin_us = 20000;
-    double warm_s = 65.0, rc_mb = 0.0;
-    bool check = false;
+    double warm_s = 65.0, rc_mb = 0.0, rc_pct = 0.0, rc_horizon = 0.0;
+    bool check = false, act_local = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto val = [&]() -> std::string { return i + 1 < argc ? std::string(argv[++i]) : std::string(); };
         if (a == "--replay") profile_path = val();
         else if (a == "--seed") seed = std::strtoull(val().c_str(), nullptr, 10);
+        else if (a == "--recode-seed") plan_seed = std::strtoull(val().c_str(), nullptr, 10), have_plan_seed = true;
         else if (a == "--steps") steps = std::max(1, std::atoi(val().c_str()));
         else if (a == "--layers-max") layers_max = std::atoi(val().c_str());
         else if (a == "--experts-per-layer") P = std::atoi(val().c_str());
@@ -653,6 +714,11 @@ inline int replay_main(int argc, char** argv) {
         else if (a == "--recode") recode = val();
         else if (a == "--recode-mb") rc_mb = std::atof(val().c_str());
         else if (a == "--recode-policy") rc_policy = val();
+        else if (a == "--recode-pct") rc_pct = std::atof(val().c_str());
+        else if (a == "--recode-gain") rc_gain = val();
+        else if (a == "--recode-horizon") rc_horizon = std::atof(val().c_str());
+        else if (a == "--job-rows") job_rows = val();
+        else if (a == "--act-local") act_local = true;
         else if (a == "--spin-us") spin_us = std::atoi(val().c_str());
         else {
             std::fprintf(stderr, "replay: unknown argument %s\n", a.c_str());
@@ -674,6 +740,7 @@ inline int replay_main(int argc, char** argv) {
         return 2;
     }
     const int NH = parts;
+    if (!have_plan_seed) plan_seed = seed;
 
     // the layers and their format pairs
     std::vector<Pair> pairs;
@@ -714,10 +781,13 @@ inline int replay_main(int argc, char** argv) {
     for (LayerRun& lr : L) {
         lr.P = P;
         lr.K.set(lr.p->K), lr.G.set(lr.p->G), lr.R.set(lr.p->R), lr.H.set(lr.p->H);
-        Rng pr(seed * 1000003ull + (uint64_t) lr.p->il);   // (the heat rank -> pool slot map: a seeded shuffle)
-        lr.perm.resize((size_t) P);
-        for (int i = 0; i < P; ++i) lr.perm[(size_t) i] = i;
-        for (int i = P - 1; i > 0; --i) std::swap(lr.perm[(size_t) i], lr.perm[pr.below((uint64_t) i + 1)]);
+        for (int v = 0; v < 2; ++v) {   // (the heat rank -> pool slot map: a seeded shuffle; v 1: the policy's, --recode-seed)
+            Rng pr((v ? plan_seed : seed) * 1000003ull + (uint64_t) lr.p->il);
+            std::vector<int>& perm = v ? lr.perm_plan : lr.perm;
+            perm.resize((size_t) P);
+            for (int i = 0; i < P; ++i) perm[(size_t) i] = i;
+            for (int i = P - 1; i > 0; --i) std::swap(perm[(size_t) i], perm[pr.below((uint64_t) i + 1)]);
+        }
     }
     const Seq seq = generate(L, seed, steps, prof.steps);
     char hbuf[32];
@@ -782,8 +852,12 @@ inline int replay_main(int argc, char** argv) {
         }
         gg::iq_cpu_prepare_rows(pr.tg);
         gg::iq_cpu_prepare_rows(pr.td);
-        pr.rc_idx.assign((size_t) P, -1);
+        pr.rc_off.assign((size_t) P, kNoRc);
+        pr.rc_has_gu.assign((size_t) P, 0), pr.rc_has_dn.assign((size_t) P, 0);
         pr.heat.assign((size_t) P, 0);
+        pr.rate.assign((size_t) P, 0.0);
+        pr.nt_hist.assign((size_t) P, rp::NtHist());
+        for (rp::NtHist& h : pr.nt_hist) std::fill(h.w, h.w + rp::kMaxNt, 0.0);
     }
     gg::iq_cpu_row_hint(E);
 
@@ -804,51 +878,111 @@ inline int replay_main(int argc, char** argv) {
             if (pr.dn_kind) pr.dn_half = (kind_rb(pr.dn_kind, FF) * (size_t) Eh + 63) & ~(size_t) 63;
             pr.rc_slot_bytes = (pr.gu_kind ? 2 * pr.gu_half : 0) + pr.dn_half;
         }
-        for (const LayerRun& lr : L)   // (the heat each pool slot carries: its rank's calls, summed over the layers)
-            for (size_t r = 0; r < lr.p->H.size(); ++r) pairs[(size_t) lr.pair].heat[(size_t) lr.perm[r % (size_t) P]] += lr.p->H[r];
+        for (const LayerRun& lr : L) {   // (the heat each pool slot carries: its rank's calls, summed over the layers)
+            for (size_t r = 0; r < lr.p->H.size(); ++r) pairs[(size_t) lr.pair].heat[(size_t) lr.perm_plan[r % (size_t) P]] += lr.p->H[r];
+            // the plan's rate and tokens: the layer's lane entries a decode step spread by the heat's shares, the layer's
+            // entries' tokens (G: tokens an expert per call, 1..16 and 17+; past 8 tokens an entry is split in entries of 8)
+            double ks = 0.0, kn = 0.0, hs = 0.0;
+            for (size_t i = 0; i < lr.p->K.size(); ++i) ks += (double) lr.p->K[i] * (double) (i + 1 + (i == 16 ? 1 : 0)), kn += (double) lr.p->K[i];
+            for (uint64_t v : lr.p->H) hs += (double) v;
+            const double ent_step = kn > 0.0 ? (double) lr.p->calls / (double) prof.steps * ks / kn : 0.0;
+            double ew[rp::kMaxNt] = {};
+            for (size_t i = 0; i < lr.p->G.size(); ++i) {
+                const double v = (double) lr.p->G[i];
+                const int n = (int) i + 1;
+                if (n <= rp::kMaxNt) ew[n - 1] += v;
+                else if (n <= 16) ew[rp::kMaxNt - 1] += v, ew[n - rp::kMaxNt - 1] += v;
+                else ew[rp::kMaxNt - 1] += 2.0 * v, ew[1] += v;   // (17+: ~18 tokens = 8 + 8 + 2)
+            }
+            double es = 0.0;
+            for (double v : ew) es += v;
+            for (size_t r = 0; r < lr.p->H.size() && hs > 0.0; ++r) {
+                Pair& pr = pairs[(size_t) lr.pair];
+                const size_t sl = (size_t) lr.perm_plan[r % (size_t) P];
+                const double rt = ent_step * (double) lr.p->H[r] / hs;
+                pr.rate[sl] += rt;
+                for (int k = 0; k < rp::kMaxNt && es > 0.0; ++k) pr.nt_hist[sl].w[k] += rt * ew[k] / es;
+            }
+        }
         std::vector<RcCand> cand;
+        size_t need_all = 0;
         for (size_t pi = 0; pi < pairs.size(); ++pi) {
             const Pair& pr = pairs[pi];
             if (pr.rc_slot_bytes == 0) continue;
-            for (int e = 0; e < P; ++e)
-                cand.push_back({(int) pi, e, pr.heat[(size_t) e], (pr.gu_kind == 2 || pr.gu_kind == 5 || pr.dn_kind == 2) ? 2.5 : 1.0,
-                                pr.rc_slot_bytes * (size_t) NH});
+            for (int e = 0; e < P; ++e) {
+                RcCand c;
+                c.pair = (int) pi, c.slot = e, c.heat = pr.heat[(size_t) e];
+                c.weight = (pr.gu_kind == 2 || pr.gu_kind == 5 || pr.dn_kind == 2) ? 2.5 : 1.0;
+                c.need = pr.rc_slot_bytes * (size_t) NH;
+                c.gu_kind = pr.gu_kind, c.dn_kind = pr.dn_kind;
+                c.gu_need = pr.gu_kind ? 2 * pr.gu_half * (size_t) NH : 0, c.dn_need = pr.dn_kind ? pr.dn_half * (size_t) NH : 0;
+                c.gu_blocks = (uint64_t) 2 * (uint64_t) (FF / NH) * (uint64_t) (E / 256), c.dn_blocks = (uint64_t) (E / NH) * (uint64_t) (FF / 256);
+                c.rate = pr.rate[(size_t) e];
+                c.hist = pr.nt_hist[(size_t) e];
+                need_all += c.need;
+                cand.push_back(c);
+            }
         }
-        const std::vector<int> chosen = choose_recode(cand, (uint64_t) (rc_mb * 1048576.0), rc_policy, err);
+        if (rc_pct > 0.0) rc_mb = rc_pct / 100.0 * (double) need_all / 1048576.0;
+        rp::GainTable table = rp::GainTable::builtin();
+        if (!rc_gain.empty() && !rp::GainTable::load(rc_gain, table, err)) {
+            std::fprintf(stderr, "replay: --recode-gain %s\n", err.c_str());
+            return 2;
+        }
+        if (rc_horizon > 0.0) table.horizon_steps = rc_horizon;
+        rp::Result info;
+        const std::vector<RcPick> chosen = choose_recode(cand, (uint64_t) (rc_mb * 1048576.0), rc_policy, table, NH, &info, err);
         if (!err.empty()) {
             std::fprintf(stderr, "replay: %s\n", err.c_str());
             return 2;
         }
-        for (int ci : chosen) pairs[(size_t) cand[(size_t) ci].pair].rc_idx[(size_t) cand[(size_t) ci].slot] = pairs[(size_t) cand[(size_t) ci].pair].rc_n++;
+        size_t n_gu = 0, n_dn = 0;
+        for (const RcPick& pk : chosen) {   // (a pick's copy: gate+up first, then down; offsets in pick order)
+            Pair& pr = pairs[(size_t) cand[(size_t) pk.cand].pair];
+            const size_t sl = (size_t) cand[(size_t) pk.cand].slot;
+            if (!pk.gu && !pk.dn) continue;
+            pr.rc_off[sl] = pr.rc_used;
+            pr.rc_has_gu[sl] = pk.gu, pr.rc_has_dn[sl] = pk.dn;
+            pr.rc_used += (pk.gu ? 2 * pr.gu_half : 0) + (pk.dn ? pr.dn_half : 0);
+            ++pr.rc_n, n_gu += pk.gu, n_dn += pk.dn;
+        }
+        const double cv0 = now_ms();
         for (Pair& pr : pairs) {
             if (pr.rc_n == 0) continue;
             const int FFh = FF / NH, Eh = E / NH;
             for (int X = 0; X < NH; ++X) {
-                uint8_t* m = (uint8_t*) os::anon_alloc(pr.rc_slot_bytes * (size_t) pr.rc_n, NH > 1 ? X : -1, NH);
+                uint8_t* m = (uint8_t*) os::anon_alloc(pr.rc_used, NH > 1 ? X : -1, NH);
                 if (m == nullptr) {
                     std::fprintf(stderr, "replay: out of memory for %s's recoded copies\n", pr.name.c_str());
                     return 2;
                 }
                 pr.rc_base.push_back(m);
-                rc_bytes += pr.rc_slot_bytes * (size_t) pr.rc_n;
+                rc_bytes += pr.rc_used;
                 for (int e = 0; e < P; ++e) {
-                    if (pr.rc_idx[(size_t) e] < 0) continue;
-                    uint8_t* dst = m + (size_t) pr.rc_idx[(size_t) e] * pr.rc_slot_bytes;
-                    if (pr.gu_kind) {
+                    if (pr.rc_off[(size_t) e] == kNoRc) continue;
+                    uint8_t* dst = m + pr.rc_off[(size_t) e];
+                    if (pr.rc_has_gu[(size_t) e]) {
                         kind_convert(pr.gu_kind, pr.mat(e, X, 0, NH), pr.gr, FFh, E, dst);
                         kind_convert(pr.gu_kind, pr.mat(e, X, 1, NH), pr.gr, FFh, E, dst + pr.gu_half);
                         dst += 2 * pr.gu_half;
                     }
-                    if (pr.dn_kind) kind_convert(pr.dn_kind, pr.mat(e, X, 2, NH), pr.dr, Eh, FF, dst);
+                    if (pr.rc_has_dn[(size_t) e]) kind_convert(pr.dn_kind, pr.mat(e, X, 2, NH), pr.dr, Eh, FF, dst);
                 }
             }
         }
-        std::printf("replay: recode %s (policy %s, budget %.0f MB): %zu pool experts recoded, %.1f MB\n", recode.c_str(), rc_policy.c_str(),
-                    rc_mb, chosen.size(), (double) rc_bytes / 1048576.0);
+        std::printf("replay: recode %s (policy %s, budget %.1f MB of %.1f MB all candidates need): %zu pool experts recoded (%zu gate+up, %zu down roles), "
+                    "%.1f MB, build %.0f ms (one thread)\n",
+                    recode.c_str(), rc_policy.c_str(), rc_mb, (double) need_all / 1048576.0, (size_t) std::count_if(chosen.begin(), chosen.end(), [](const RcPick& k) { return k.gu || k.dn; }),
+                    n_gu, n_dn, (double) rc_bytes / 1048576.0, now_ms() - cv0);
+        if (rc_policy == "gain")
+            std::printf("replay: plan: %d roles eligible of %zu, %d chosen, %.1f MB, expected saving %.1f us a decode step (%.0f-step horizon), build %.1f ms wall at %d threads\n",
+                        info.n_eligible, cand.size() * 2, (int) info.chosen.size(), (double) info.bytes / 1048576.0, info.save_step_us, table.horizon_steps,
+                        info.build_us * 1e-3, table.conv_threads);
     }
     std::printf("replay: %d threads (%d a node, %d part%s), %zu format pairs, P = %d experts a pair, weights %.1f MB%s, row jobs %s\n",
                 threads, per_node, NH, NH > 1 ? "s" : "", pairs.size(), P, (double) raw_bytes / 1048576.0,
-                rc_bytes ? (", recoded " + std::to_string((int) (rc_bytes >> 20)) + " MB").c_str() : "", "lane_rows()");
+                rc_bytes ? (", recoded " + std::to_string((int) (rc_bytes >> 20)) + " MB").c_str() : "",
+                job_rows.empty() ? "lane_rows()" : ("fixed " + job_rows).c_str());
     for (const Pair& pr : pairs) {
         int n = 0;
         for (const LayerRun& lr : L) n += lr.pair == (int) (&pr - pairs.data());
@@ -859,6 +993,27 @@ inline int replay_main(int argc, char** argv) {
     Exec ex;
     ex.pairs = &pairs, ex.layers = &L, ex.lane = &lane, ex.threads = threads;
     ex.init(seq);
+    if (act_local) {
+        if (NH < 2) {
+            std::fprintf(stderr, "replay: --act-local needs --parts 2\n");
+            return 2;
+        }
+        ex.aq_n1 = (uint8_t*) os::anon_alloc(ex.aq.size(), 1, NH);
+        if (ex.aq_n1 == nullptr) {
+            std::fprintf(stderr, "replay: out of memory for --act-local\n");
+            return 2;
+        }
+        std::memset(ex.aq_n1, 0, ex.aq.size());   // (first touched here; the jobs of node 1 write nothing to it)
+    }
+    if (!job_rows.empty()) {
+        ex.rows_gu = std::atoi(job_rows.c_str());
+        const size_t cm = job_rows.find(',');
+        ex.rows_dn = cm == std::string::npos ? ex.rows_gu : std::atoi(job_rows.c_str() + cm + 1);
+        if (ex.rows_gu < 1 || ex.rows_dn < 1) {
+            std::fprintf(stderr, "replay: --job-rows GU,DN: rows a job, positive\n");
+            return 2;
+        }
+    }
     std::FILE* jf = json_path.empty() ? nullptr : std::fopen(json_path.c_str(), "w");
     if (!json_path.empty() && jf == nullptr) {
         std::fprintf(stderr, "replay: cannot write %s\n", json_path.c_str());

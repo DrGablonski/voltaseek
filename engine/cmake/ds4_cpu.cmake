@@ -96,6 +96,14 @@ target_link_libraries(ds4_lane_bench PRIVATE maya_kernels_cpu)
 set(_ds4_replay_args --replay ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/ds4_lane_profile_ci.txt --experts-per-layer 4 --steps 2
     --threads 2 --parts 1 --recode iq1_lut --recode-mb 200)
 set(_ds4_replay_arms "iq1_lut=0,iq2_fast=0\\;iq1_lut=1,iq2_fast=1")
+# (name, whether the plan picks gate+up roles (any|pos|zero), whether it picks down roles, then --replay args after the common ones)
+function(ds4_gain_replay_test name gu dn)
+  string(JOIN " " _x ${ARGN})
+  add_test(NAME ${name} COMMAND ${CMAKE_COMMAND} -DBENCH=$<TARGET_FILE:ds4_lane_bench>
+           "-DARGS=--replay ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/ds4_lane_profile_ci.txt --experts-per-layer 4 --steps 2 --threads 2 --parts 1 --recode-policy gain --check ${_x}"
+           -DGU=${gu} -DDN=${dn} -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ds4_lane_replay_gain.cmake)
+  set_tests_properties(${name} PROPERTIES TIMEOUT 120 ENVIRONMENT "${_env}")
+endfunction()
 foreach(_avx2 0 1)
   set(_sfx "")
   set(_env "")
@@ -109,9 +117,21 @@ foreach(_avx2 0 1)
            "-DARGS=${_ds4_replay_args}" -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/ds4_lane_replay_det.cmake)
   set_tests_properties(ds4_lane_replay_check${_sfx} ds4_lane_replay_abba${_sfx} ds4_lane_replay_det${_sfx}
                        PROPERTIES TIMEOUT 120 ENVIRONMENT "${_env}")
+  # --recode-policy gain (MAYA_DS4_Q4X_PLAN=gain's plan, src/ds4/ds4_recode_plan.hpp) against the raw control, bit for bit
+  # (cmake/ds4_lane_replay_gain.cmake): the built-in table; a table where every role pays (gate+up and down copies, the
+  # iq1_lut form); one where only the down copies pay (gate+up stays raw)
+  set(_gd ${CMAKE_CURRENT_SOURCE_DIR}/tests/data)
+  ds4_gain_replay_test(ds4_lane_replay_gain${_sfx} any any --recode iq1x --recode-pct 60)
+  ds4_gain_replay_test(ds4_lane_replay_gain_all${_sfx} pos pos --recode iq1_lut --recode-pct 60 --recode-gain ${_gd}/ds4_recode_gain_all.csv)
+  ds4_gain_replay_test(ds4_lane_replay_gain_dn${_sfx} zero pos --recode iq1x --recode-pct 100 --recode-gain ${_gd}/ds4_recode_gain_dn.csv)
 endforeach()
 set_tests_properties(ds4_lane_replay_check ds4_lane_replay_check_avx2 PROPERTIES PASS_REGULAR_EXPRESSION "check: ALL OK")
 set_tests_properties(ds4_lane_replay_abba ds4_lane_replay_abba_avx2 PROPERTIES PASS_REGULAR_EXPRESSION "B/A ratio")
+# the recode plan (MAYA_DS4_Q4X_PLAN=gain, src/ds4/ds4_recode_plan.hpp): scoring, the greedy under the byte budget, the gain table's CSV,
+# and a copy of the engine hook's glue; CPU only
+add_executable(ds4_recode_plan_test tests/ds4_recode_plan_test.cpp)
+add_test(NAME ds4_recode_plan COMMAND ds4_recode_plan_test)
+set_tests_properties(ds4_recode_plan PROPERTIES TIMEOUT 60)
 # the CPU lane's exact AVX-512 rows without VBMI (src/ds4/ds4_iq512_kern.inc: IQ2_XS, IQ3_XXS, IQ1_M) bit for bit
 # against ggml-cpu's dot, one thread, no GPU: forced on (any CPU with AVX-512 F/BW/VL/DQ and BMI2), and this CPU's
 # default choice; --bench times the rows
